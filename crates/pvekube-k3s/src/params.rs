@@ -170,7 +170,11 @@ pub fn k3s_server_args(
 }
 
 /// Agent-arg set for the k3s service.
-pub fn k3s_agent_args(_config: &ClusterConfig, node: &ResolvedNode, server_ip: &str) -> Vec<String> {
+pub fn k3s_agent_args(
+    _config: &ClusterConfig,
+    node: &ResolvedNode,
+    server_ip: &str,
+) -> Vec<String> {
     vec![
         "agent".to_owned(),
         "--node-name".to_owned(),
