@@ -1,9 +1,19 @@
-//! Proxmox VE API client. The first slice covers token auth and the
-//! `/version` endpoint; VM lifecycle calls land with the M0 walking skeleton.
+//! Proxmox VE API client: token/ticket auth, TLS fingerprint pinning,
+//! task handling, and the VM/storage lifecycle operations exposed through
+//! the mockable [`ProxmoxApi`] trait.
 
+pub mod api;
 pub mod client;
+pub mod tls;
+pub mod types;
 
-pub use client::{ProxmoxClient, ProxmoxError};
+pub use api::{ProxmoxApi, DOWNLOAD_CONTENT_IMPORT, Params};
+pub use client::{Auth, ProxmoxClient, ProxmoxError};
+pub use tls::{normalize_fingerprint, sha256_hex};
+pub use types::{
+    NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, TicketResponse, VmConfig,
+    VmStatus, upid_node,
+};
 
 /// Install the process-wide rustls crypto provider.
 ///
