@@ -40,12 +40,7 @@ pub fn normalize_fingerprint(raw: &str) -> Result<String, ProxmoxError> {
 /// expiry checks of the CA path, and intermediates are not consulted; only
 /// the fingerprint of the presented leaf certificate decides trust.
 pub fn pinned_client_config(fingerprint: &str) -> Result<rustls::ClientConfig, ProxmoxError> {
-    let pin_hex = normalize_fingerprint(fingerprint)?;
-    let mut pin = [0u8; 32];
-    for (index, chunk) in pin_hex.as_bytes().chunks_exact(2).enumerate() {
-        pin[index] = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex chunk"), 16)
-            .expect("validated hex");
-    }
+    let pin = decode_fingerprint(normalize_fingerprint(fingerprint)?.as_bytes());
 
     let provider = rustls::crypto::ring::default_provider();
     let mut config = rustls::ClientConfig::builder_with_provider(provider.clone().into())
@@ -124,6 +119,16 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
     }
 }
 
+/// 64 hex digits to 32 raw bytes (input validated by `normalize_fingerprint`).
+fn decode_fingerprint(hex_digits: &[u8]) -> [u8; 32] {
+    let mut pin = [0u8; 32];
+    for (index, chunk) in hex_digits.as_chunks::<2>().0.iter().enumerate() {
+        pin[index] = u8::from_str_radix(std::str::from_utf8(chunk).expect("hex chunk"), 16)
+            .expect("validated hex");
+    }
+    pin
+}
+
 fn hex_upper(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for (index, byte) in bytes.iter().enumerate() {
@@ -192,14 +197,8 @@ mod tests {
         let cert_bytes = vec![0x30u8, 0x82, 0x01, 0x00, 0xde, 0xad];
         let pin = sha256_hex(&cert_bytes);
         let provider = rustls::crypto::ring::default_provider();
-        let mut pin_bytes = [0u8; 32];
-        for (index, chunk) in pin.as_bytes().chunks_exact(2).enumerate() {
-            pin_bytes[index] =
-                u8::from_str_radix(std::str::from_utf8(chunk).expect("hex chunk"), 16)
-                    .expect("validated hex");
-        }
         let verifier = FingerprintVerifier {
-            pin: pin_bytes,
+            pin: decode_fingerprint(pin.as_bytes()),
             algorithms: provider.signature_verification_algorithms,
         };
         let cert = rustls::pki_types::CertificateDer::from(cert_bytes);

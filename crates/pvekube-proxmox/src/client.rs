@@ -48,8 +48,14 @@ pub enum ProxmoxError {
 /// never persisted.
 #[derive(Clone)]
 pub enum Auth {
-    Token { token_id: String, token_secret: SecretString },
-    Ticket { ticket: SecretString, csrf: SecretString },
+    Token {
+        token_id: String,
+        token_secret: SecretString,
+    },
+    Ticket {
+        ticket: SecretString,
+        csrf: SecretString,
+    },
 }
 
 #[derive(Clone)]
@@ -177,9 +183,16 @@ impl ProxmoxClient {
         Ok(join(&self.endpoint, &format!("/api2/json{path}")))
     }
 
-    fn authorize(&self, request: reqwest::RequestBuilder, mutating: bool) -> reqwest::RequestBuilder {
+    fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+        mutating: bool,
+    ) -> reqwest::RequestBuilder {
         match &self.auth {
-            Auth::Token { token_id, token_secret } => request.header(
+            Auth::Token {
+                token_id,
+                token_secret,
+            } => request.header(
                 reqwest::header::AUTHORIZATION,
                 format!("PVEAPIToken={}={}", token_id, token_secret.expose_secret()),
             ),
@@ -234,7 +247,8 @@ impl ProxmoxClient {
         path: &str,
         form: &[(&str, String)],
     ) -> Result<T, ProxmoxError> {
-        self.send_json(reqwest::Method::POST, path, Some(form)).await
+        self.send_json(reqwest::Method::POST, path, Some(form))
+            .await
     }
 
     pub(crate) async fn put<T: DeserializeOwned>(
@@ -284,8 +298,7 @@ impl ProxmoxClient {
     ) -> Result<Option<T>, ProxmoxError> {
         let request = self
             .authorize(
-                self.http
-                    .request(reqwest::Method::GET, self.api_url(path)?),
+                self.http.request(reqwest::Method::GET, self.api_url(path)?),
                 false,
             )
             .header(reqwest::header::ACCEPT, "application/json");

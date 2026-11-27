@@ -42,7 +42,10 @@ pub fn content_hash(config: &ClusterConfig) -> Result<String, ConfigError> {
         object.remove("meta");
     }
     let canonical = serde_json::to_string(&value)?;
-    Ok(format!("sha256:{}", hex(&Sha256::digest(canonical.as_bytes()))))
+    Ok(format!(
+        "sha256:{}",
+        hex(&Sha256::digest(canonical.as_bytes()))
+    ))
 }
 
 /// Current UTC time as an RFC 3339 timestamp with second precision.
@@ -72,8 +75,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let year = year_of_era as i64 + era * 400;
-    let day_of_year =
-        day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); // [0, 365]
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100); // [0, 365]
     let mp = (5 * day_of_year + 2) / 153; // [0, 11]
     let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
@@ -128,13 +130,13 @@ pub fn write_cluster_config(
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| StateError::Create {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| StateError::Create {
+            path: parent.to_owned(),
+            source,
+        })?;
     }
     let temp = sibling_temp_path(path);
     {
@@ -174,10 +176,7 @@ fn sibling_temp_path(path: &Path) -> PathBuf {
         .map(|name| name.to_owned())
         .unwrap_or_default();
     let mut temp = path.to_owned();
-    temp.set_file_name(format!(
-        ".{}.tmp",
-        file_name.to_string_lossy()
-    ));
+    temp.set_file_name(format!(".{}.tmp", file_name.to_string_lossy()));
     temp
 }
 
@@ -192,7 +191,7 @@ fn snapshot_to_history(path: &Path, history_dir: &Path) -> Result<Option<PathBuf
             return Err(StateError::Read {
                 path: path.to_owned(),
                 source,
-            })
+            });
         }
     };
     fs::create_dir_all(history_dir).map_err(|source| StateError::Create {
@@ -218,7 +217,10 @@ fn prune_history(history_dir: &Path) -> Result<(), StateError> {
             source,
         })?;
         let path = entry.path();
-        if path.extension().is_some_and(|extension| extension == "yaml") {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "yaml")
+        {
             let modified = entry
                 .metadata()
                 .map_err(|source| StateError::Read {
@@ -234,10 +236,7 @@ fn prune_history(history_dir: &Path) -> Result<(), StateError> {
     while entries.len() > HISTORY_KEEP {
         let (path, _) = entries.remove(0);
         if let Err(source) = fs::remove_file(&path) {
-            return Err(StateError::Write {
-                path,
-                source,
-            });
+            return Err(StateError::Write { path, source });
         }
     }
     Ok(())
@@ -380,9 +379,8 @@ mod tests {
         };
 
         let mut config = sample_config("stampcheck");
-        let report =
-            write_cluster_config(&config_path, &history_dir, &mut config, &identity)
-                .expect("first write");
+        let report = write_cluster_config(&config_path, &history_dir, &mut config, &identity)
+            .expect("first write");
         assert!(report.history_path.is_none());
 
         let on_disk = crate::from_path(&config_path).expect("reload");
@@ -391,16 +389,20 @@ mod tests {
             Some(report.content_hash.as_str())
         );
         assert_eq!(
-            on_disk.meta.generated_by.as_ref().expect("generated_by").version,
+            on_disk
+                .meta
+                .generated_by
+                .as_ref()
+                .expect("generated_by")
+                .version,
             "0.1.0"
         );
         assert!(on_disk.meta.updated_at.is_some());
 
         // Second write snapshots the first file.
         let mut config = sample_config("stampcheck-renamed");
-        let report =
-            write_cluster_config(&config_path, &history_dir, &mut config, &identity)
-                .expect("second write");
+        let report = write_cluster_config(&config_path, &history_dir, &mut config, &identity)
+            .expect("second write");
         let snapshot = report.history_path.expect("snapshot");
         assert!(snapshot.exists());
         assert_eq!(history_dir.read_dir().expect("history").count(), 1);

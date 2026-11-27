@@ -9,7 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::client::{ProxmoxClient, ProxmoxError};
-use crate::types::{NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, VmConfig, VmStatus};
+use crate::types::{
+    NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, VmConfig, VmStatus,
+};
 
 /// One qemu configuration parameter (`agent=1`, `cores=2`, ...). The API
 /// accepts every value as a string in form encoding.
@@ -17,6 +19,18 @@ pub type Params = Vec<(String, String)>;
 
 /// Content type for storage uploads/downloads (`iso`, `import`, ...).
 pub const DOWNLOAD_CONTENT_IMPORT: &str = "import";
+
+/// Parameters for [`ProxmoxApi::download_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadUrlRequest<'a> {
+    pub node: &'a str,
+    pub storage: &'a str,
+    pub filename: &'a str,
+    pub url: &'a str,
+    pub content: &'a str,
+    pub checksum: &'a str,
+    pub checksum_algorithm: &'a str,
+}
 
 #[async_trait]
 pub trait ProxmoxApi: Send + Sync {
@@ -38,16 +52,7 @@ pub trait ProxmoxApi: Send + Sync {
 
     /// Ask Proxmox to download a file (image) onto a storage, verifying the
     /// checksum server-side. Returns the task UPID.
-    async fn download_url(
-        &self,
-        node: &str,
-        storage: &str,
-        filename: &str,
-        url: &str,
-        content: &str,
-        checksum: &str,
-        checksum_algorithm: &str,
-    ) -> Result<String, ProxmoxError>;
+    async fn download_url(&self, request: &DownloadUrlRequest<'_>) -> Result<String, ProxmoxError>;
 
     /// Create a qemu VM. Returns the task UPID.
     async fn create_qemu(
@@ -131,25 +136,22 @@ impl ProxmoxApi for ProxmoxClient {
             .map(|data| data.unwrap_or_default())
     }
 
-    async fn download_url(
-        &self,
-        node: &str,
-        storage: &str,
-        filename: &str,
-        url: &str,
-        content: &str,
-        checksum: &str,
-        checksum_algorithm: &str,
-    ) -> Result<String, ProxmoxError> {
+    async fn download_url(&self, request: &DownloadUrlRequest<'_>) -> Result<String, ProxmoxError> {
         let form = [
-            ("content", content.to_owned()),
-            ("filename", filename.to_owned()),
-            ("url", url.to_owned()),
-            ("checksum", checksum.to_owned()),
-            ("checksum-algorithm", checksum_algorithm.to_owned()),
+            ("content", request.content.to_owned()),
+            ("filename", request.filename.to_owned()),
+            ("url", request.url.to_owned()),
+            ("checksum", request.checksum.to_owned()),
+            ("checksum-algorithm", request.checksum_algorithm.to_owned()),
         ];
         let upid: String = self
-            .post(&format!("/nodes/{node}/storage/{storage}/download-url"), &form)
+            .post(
+                &format!(
+                    "/nodes/{}/storage/{}/download-url",
+                    request.node, request.storage
+                ),
+                &form,
+            )
             .await?;
         Ok(upid)
     }
@@ -175,10 +177,8 @@ impl ProxmoxApi for ProxmoxClient {
         new_vmid: u32,
         params: &Params,
     ) -> Result<String, ProxmoxError> {
-        let mut form: Vec<(&str, String)> = vec![
-            ("newid", new_vmid.to_string()),
-            ("full", "1".to_owned()),
-        ];
+        let mut form: Vec<(&str, String)> =
+            vec![("newid", new_vmid.to_string()), ("full", "1".to_owned())];
         for (key, value) in params {
             form.push((key.as_str(), value.clone()));
         }
@@ -326,10 +326,7 @@ mod wiremock_tests {
 
         let client = token_client(&server.uri());
         let error = client.version().await.expect_err("401");
-        assert!(matches!(
-            error,
-            ProxmoxError::Status { status: 401, .. }
-        ));
+        assert!(matches!(error, ProxmoxError::Status { status: 401, .. }));
     }
 
     #[tokio::test]
@@ -350,14 +347,20 @@ mod wiremock_tests {
             .and(path("/api2/json/nodes/pve1/qemu/100/agent/ping"))
             .and(header("Cookie", "PVEAuthCookie=PVE:root@pam:ticket"))
             .and(header("CSRFPreventionToken", "PVECSRFToken:csrf"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
             .expect(1)
             .mount(&server)
             .await;
 
-        ProxmoxClient::bootstrap_ticket_for_tests(&server.uri(), "root@pam", SecretString::from("hunter2"))
-            .await
-            .expect("bootstrap login");
+        ProxmoxClient::bootstrap_ticket_for_tests(
+            &server.uri(),
+            "root@pam",
+            SecretString::from("hunter2"),
+        )
+        .await
+        .expect("bootstrap login");
         let client = ProxmoxClient::for_tests(
             &server.uri(),
             Auth::Ticket {
@@ -451,10 +454,7 @@ mod wiremock_tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api2/json/nodes/pve1/qemu/200/agent/ping"))
-            .respond_with(
-                ResponseTemplate::new(500)
-                    .set_body_string("guest agent is not running"),
-            )
+            .respond_with(ResponseTemplate::new(500).set_body_string("guest agent is not running"))
             .mount(&server)
             .await;
 
@@ -463,10 +463,7 @@ mod wiremock_tests {
             .guest_agent_ping("pve1", 200)
             .await
             .expect_err("no agent");
-        assert!(matches!(
-            error,
-            ProxmoxError::Status { status: 500, .. }
-        ));
+        assert!(matches!(error, ProxmoxError::Status { status: 500, .. }));
     }
 
     #[tokio::test]
@@ -489,15 +486,15 @@ mod wiremock_tests {
 
         let client = token_client(&server.uri());
         let upid = client
-            .download_url(
-                "pve1",
-                "local-lvm",
-                "debian-12-generic-amd64.qcow2",
-                "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2",
-                DOWNLOAD_CONTENT_IMPORT,
-                "d597a8b422a0fa7f7cf1a0477d23be7f7514f32e57ccb8d0c69156e1be4a7e1712fb64aee6298520d70aa573b801d0cfe3392ab5de39829728760c0cf99ef4ec",
-                "sha512",
-            )
+            .download_url(&DownloadUrlRequest {
+                node: "pve1",
+                storage: "local-lvm",
+                filename: "debian-12-generic-amd64.qcow2",
+                url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2",
+                content: DOWNLOAD_CONTENT_IMPORT,
+                checksum: "d597a8b422a0fa7f7cf1a0477d23be7f7514f32e57ccb8d0c69156e1be4a7e1712fb64aee6298520d70aa573b801d0cfe3392ab5de39829728760c0cf99ef4ec",
+                checksum_algorithm: "sha512",
+            })
             .await
             .expect("download task");
         assert!(upid.starts_with("UPID:pve1:"));

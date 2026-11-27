@@ -23,3 +23,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 pvekube-k3s.workspace = true
 pvekube-proxmox.workspace = true
+secrecy.workspace = true

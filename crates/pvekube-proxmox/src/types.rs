@@ -121,7 +121,11 @@ impl TaskStatus {
         if self.is_running() || self.is_ok() {
             return None;
         }
-        Some(self.exitcode.clone().unwrap_or_else(|| "unknown".to_owned()))
+        Some(
+            self.exitcode
+                .clone()
+                .unwrap_or_else(|| "unknown".to_owned()),
+        )
     }
 }
 
@@ -145,8 +149,7 @@ mod tests {
 
     #[test]
     fn upid_node_parses_first_segment() {
-        let upid =
-            "UPID:pve1:00001234:00000001:00000000:qmcreate:9001:root@pam:";
+        let upid = "UPID:pve1:00001234:00000001:00000000:qmcreate:9001:root@pam:";
         assert_eq!(upid_node(upid), Some("pve1"));
         assert_eq!(upid_node("not-a-upid"), None);
         assert_eq!(upid_node("UPID:"), None);
@@ -180,10 +183,7 @@ mod tests {
             endtime: Some(2),
         };
         assert!(!failed.is_ok());
-        assert_eq!(
-            failed.failure(),
-            Some("exit code 1".to_owned())
-        );
+        assert_eq!(failed.failure(), Some("exit code 1".to_owned()));
     }
 
     #[test]
@@ -197,10 +197,16 @@ mod tests {
         }))
         .expect("config");
         assert!(config.is_template());
-        assert_eq!(config.tag_list(), vec!["pvekube", "role=template", "os=debian-12"]);
+        assert_eq!(
+            config.tag_list(),
+            vec!["pvekube", "role=template", "os=debian-12"]
+        );
         // Named fields are captured by their struct fields; flatten keeps
         // everything else for the raw escape hatch.
         assert_eq!(config.digest.as_deref(), Some("abc"));
-        assert_eq!(config.raw.get("something-else"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            config.raw.get("something-else"),
+            Some(&serde_json::json!(42))
+        );
     }
 }

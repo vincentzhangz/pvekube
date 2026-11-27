@@ -162,11 +162,7 @@ pub fn os_image(distro: &Distro, version: &str) -> Option<&'static OsImage> {
 }
 
 /// Pinned cloud image for a distro/version/arch combination.
-pub fn cloud_image(
-    distro: &Distro,
-    version: &str,
-    arch: &Arch,
-) -> Option<&'static CloudImage> {
+pub fn cloud_image(distro: &Distro, version: &str, arch: &Arch) -> Option<&'static CloudImage> {
     let image = os_image(distro, version)?;
     match arch {
         Arch::Amd64 => image.amd64.as_ref(),
@@ -276,9 +272,7 @@ mod tests {
             if image.status != SupportStatus::Supported {
                 continue;
             }
-            for (arch, pinned) in
-                [(Arch::Amd64, image.amd64), (Arch::Arm64, image.arm64)]
-            {
+            for (arch, pinned) in [(Arch::Amd64, image.amd64), (Arch::Arm64, image.arm64)] {
                 let pinned = pinned.unwrap_or_else(|| {
                     panic!(
                         "supported entry {} {} must pin an {} image",
@@ -290,10 +284,7 @@ mod tests {
                 assert!(pinned.url.starts_with("https://"), "{}", pinned.url);
                 assert_eq!(pinned.checksum.len(), pinned.algorithm.hex_length());
                 assert!(
-                    pinned
-                        .checksum
-                        .chars()
-                        .all(|c| c.is_ascii_hexdigit()),
+                    pinned.checksum.chars().all(|c| c.is_ascii_hexdigit()),
                     "checksum must be lowercase-or-any hex: {}",
                     pinned.checksum
                 );

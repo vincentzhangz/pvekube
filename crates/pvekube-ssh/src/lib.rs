@@ -1,23 +1,34 @@
-//! SSH transport for pvekube. The russh-backed implementation lands with M0;
-//! this crate currently defines the addressing types shared by the planner.
+//! SSH transport for pvekube: authenticated sessions to cluster nodes with
+//! TOFU host-key pinning, command execution, and small-file transfer.
+//!
+//! The [`RemoteExec`] trait is the seam the phase runner mocks in tests;
+//! [`SshSession`] is the russh-backed implementation.
 
-use std::net::IpAddr;
+pub mod error;
+pub mod keys;
+pub mod known_hosts;
+pub mod session;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SshTarget {
-    pub user: String,
-    pub host: IpAddr,
-    pub port: u16,
-}
+use std::path::Path;
 
-impl SshTarget {
-    pub fn new(user: impl Into<String>, host: IpAddr) -> Self {
-        Self {
-            user: user.into(),
-            host,
-            port: 22,
-        }
-    }
+use async_trait::async_trait;
+
+pub use error::SshError;
+pub use keys::{LoadedKey, fingerprints_match, load_private_key};
+pub use known_hosts::{HostKeyDecision, KnownHosts};
+pub use session::{ConnectOptions, ExecOutput, HostKeyEvent, SshAuth, SshSession, SshTarget};
+
+/// Everything provisioning needs from a remote node.
+#[async_trait]
+pub trait RemoteExec: Send + Sync {
+    /// Run a command, returning exit code and captured stdout/stderr.
+    async fn exec(&self, command: &str) -> Result<ExecOutput, SshError>;
+
+    /// Copy a local file to the node.
+    async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<(), SshError>;
+
+    /// Read a remote file's bytes.
+    async fn read_file(&self, remote_path: &str) -> Result<Vec<u8>, SshError>;
 }
 
 #[cfg(test)]
@@ -25,9 +36,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_to_port_22() {
-        let target = SshTarget::new("kube", "192.168.10.11".parse().unwrap());
-        assert_eq!(target.port, 22);
-        assert_eq!(target.user, "kube");
+    fn session_types_are_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SshSession>();
+        assert_send_sync::<SshTarget>();
+        assert_send_sync::<KnownHosts>();
     }
 }

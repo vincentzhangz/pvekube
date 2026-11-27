@@ -29,10 +29,10 @@ fn schema_is_json() {
 
 #[test]
 fn proxmox_rejects_a_plaintext_endpoint() {
-    let error = pvekube_proxmox::ProxmoxClient::new(
+    let error = pvekube_proxmox::ProxmoxClient::with_token(
         "http://pve.lab.example:8006",
         "pvekube@pve!installer",
-        "secret",
+        secrecy::SecretString::from("secret"),
     )
     .expect_err("http must be rejected");
     assert!(matches!(

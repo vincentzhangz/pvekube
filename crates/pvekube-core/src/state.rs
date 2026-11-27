@@ -167,7 +167,9 @@ fn ensure_private_dir(path: &Path) -> Result<(), StateError> {
 fn is_safe_cluster_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !name.starts_with('-')
         && !name.ends_with('-')
 }
@@ -200,14 +202,17 @@ mod tests {
     #[test]
     fn layout_is_private_and_lock_is_exclusive() {
         let home = tempfile::tempdir().expect("tempdir");
-        let paths =
-            ClusterPaths::new(home.path(), "testcluster").expect("paths");
+        let paths = ClusterPaths::new(home.path(), "testcluster").expect("paths");
         paths.ensure_layout().expect("layout");
 
         use std::os::unix::fs::PermissionsExt;
         for dir in [&paths.home, &paths.cluster_dir, &paths.history_dir] {
             let mode = fs::metadata(dir).expect("meta").permissions().mode();
-            assert_eq!(mode & 0o077, 0, "{dir:?} must not be group/world accessible");
+            assert_eq!(
+                mode & 0o077,
+                0,
+                "{dir:?} must not be group/world accessible"
+            );
         }
 
         let _lock = paths.acquire_run_lock().expect("first lock");
