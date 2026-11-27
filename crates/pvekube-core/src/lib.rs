@@ -3,10 +3,16 @@
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod schema;
+pub mod stamp;
+pub mod state;
 pub mod validate;
 
 pub use config::{API_VERSION, ClusterConfig, SCHEMA_VERSION};
 pub use error::{ConfigError, from_path, from_yaml_str};
+pub use events::{EventBus, PhaseEvent, PhaseId, PhaseOutcome};
 pub use schema::{json_schema, json_schema_pretty};
+pub use stamp::{WriterIdentity, content_hash, rfc3339_now, write_cluster_config};
+pub use state::{ClusterPaths, RunLock, StateError, home_dir};
 pub use validate::{Diagnostic, Severity, ValidationReport, validate};
