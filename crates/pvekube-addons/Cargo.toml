@@ -1,0 +1,11 @@
+[package]
+name = "pvekube-addons"
+description = "MetalLB and Istio addons for pvekube"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+pvekube-core.workspace = true

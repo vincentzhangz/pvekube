@@ -1,0 +1,14 @@
+[package]
+name = "pvekube-k3s"
+description = "k3s installation and Kubernetes client helpers for pvekube"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+k8s-openapi.workspace = true
+kube.workspace = true
+rustls.workspace = true
+thiserror.workspace = true

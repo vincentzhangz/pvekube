@@ -1,0 +1,100 @@
+name: ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all --check
+
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - name: Validate the reference fixture
+        run: cargo run -q -p pvekube-cli -- validate --config crates/pvekube-core/tests/fixtures/cluster.yaml
+
+  schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Committed JSON Schema is up to date
+        run: |
+          cargo run -q -p pvekube-cli -- schema > /tmp/cluster.schema.json
+          diff -u schema/cluster.schema.json /tmp/cluster.schema.json
+
+  musl-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --target x86_64-unknown-linux-musl -p pvekube-cli --bin pvekube --example size_probe
+      - name: Verify static binaries and size budget
+        run: |
+          CLI=target/x86_64-unknown-linux-musl/release/pvekube
+          PROBE=target/x86_64-unknown-linux-musl/release/examples/size_probe
+          strip "$CLI" "$PROBE"
+          file "$CLI" | grep -q "statically linked"
+          file "$PROBE" | grep -q "statically linked"
+          CLI_SIZE=$(stat -c%s "$CLI"); echo "cli size=$CLI_SIZE"
+          PROBE_SIZE=$(stat -c%s "$PROBE"); echo "probe size=$PROBE_SIZE"
+          test "$CLI_SIZE" -lt 15728640
+          test "$PROBE_SIZE" -lt 15728640
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny check
+      - run: cargo audit
+      - name: No duplicate crypto provider
+        run: |
+          if cargo tree -i aws-lc-rs >/dev/null 2>&1; then
+            echo "aws-lc-rs must not be in the dependency graph (see ADR-0002)"
+            exit 1
+          fi
+
+  ci-ok:
+    if: always()
+    needs: [fmt, clippy, test, schema, musl-build, supply-chain]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '${{ toJSON(needs) }}' | grep -qE '"result": "(failure|cancelled)"' && exit 1 || exit 0

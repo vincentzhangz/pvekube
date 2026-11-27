@@ -1,0 +1,901 @@
+{
+  "$defs": {
+    "AgentNode": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "diskGiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dns": {
+          "items": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ip": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "memoryMiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "proxmoxNode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vmid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "ip"
+      ],
+      "type": "object"
+    },
+    "AgentOverride": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "diskGiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dns": {
+          "items": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ip": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IpNet"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "memoryMiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "proxmoxNode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vmid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "AgentsSection": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "defaults": {
+          "$ref": "#/$defs/NodeDefaults"
+        },
+        "ipRange": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/AgentNode"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "items": {
+            "$ref": "#/$defs/AgentOverride"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "defaults"
+      ],
+      "type": "object"
+    },
+    "Arch": {
+      "enum": [
+        "amd64",
+        "arm64"
+      ],
+      "type": "string"
+    },
+    "ClusterSection": {
+      "additionalProperties": false,
+      "properties": {
+        "clusterCIDR": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "k3sVersion": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "serviceCIDR": {
+          "$ref": "#/$defs/IpNet"
+        }
+      },
+      "required": [
+        "name",
+        "k3sVersion",
+        "clusterCIDR",
+        "serviceCIDR"
+      ],
+      "type": "object"
+    },
+    "Distro": {
+      "enum": [
+        "debian",
+        "ubuntu",
+        "rocky",
+        "almalinux"
+      ],
+      "type": "string"
+    },
+    "EtcdSnapshots": {
+      "additionalProperties": false,
+      "properties": {
+        "retention": {
+          "default": 10,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schedule": {
+          "default": "0 */6 * * *",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "GeneratedBy": {
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
+    "IngressGateway": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "loadBalancerIP": {
+          "format": "ipv4",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IpAddressPool": {
+      "additionalProperties": false,
+      "properties": {
+        "addresses": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "autoAssign": {
+          "default": true,
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "addresses"
+      ],
+      "type": "object"
+    },
+    "IpNet": {
+      "description": "An IPv4 or IPv6 address with prefix length",
+      "examples": [
+        "192.168.0.0/24",
+        "fd00::/32"
+      ],
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Ipv4Net"
+        },
+        {
+          "$ref": "#/$defs/Ipv6Net"
+        }
+      ],
+      "title": "IP network"
+    },
+    "Ipv4Net": {
+      "description": "An IPv4 address with prefix length",
+      "examples": [
+        "0.0.0.0/0",
+        "192.168.0.0/24"
+      ],
+      "maxLength": 18,
+      "pattern": "^(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9][0-9]|[0-9])\\/(?:3[0-2]|[1-2][0-9]|[0-9])$",
+      "title": "IPv4 network",
+      "type": "string"
+    },
+    "Ipv6Net": {
+      "description": "An IPv6 address with prefix length",
+      "examples": [
+        "::/0",
+        "fd00::/32"
+      ],
+      "maxLength": 43,
+      "pattern": "^[0-9A-Fa-f:\\.]+\\/(?:[0-9]|[1-9][0-9]|1[0-1][0-9]|12[0-8])$",
+      "title": "IPv6 network",
+      "type": "string"
+    },
+    "IstioProfile": {
+      "enum": [
+        "default",
+        "minimal",
+        "ambient"
+      ],
+      "type": "string"
+    },
+    "IstioSection": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ingressGateway": {
+          "$ref": "#/$defs/IngressGateway",
+          "default": {
+            "enabled": true
+          }
+        },
+        "injectNamespaces": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mtls": {
+          "$ref": "#/$defs/MtlsMode",
+          "default": "PERMISSIVE"
+        },
+        "profile": {
+          "$ref": "#/$defs/IstioProfile",
+          "default": "default"
+        },
+        "version": {
+          "default": "1.32.0",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "K3sSection": {
+      "additionalProperties": false,
+      "properties": {
+        "disable": {
+          "default": [
+            "servicelb",
+            "traefik"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "etcdSnapshots": {
+          "$ref": "#/$defs/EtcdSnapshots",
+          "default": {
+            "retention": 10,
+            "schedule": "0 */6 * * *"
+          }
+        },
+        "secretsEncryption": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "Meta": {
+      "additionalProperties": false,
+      "properties": {
+        "contentHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generatedBy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratedBy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "schemaVersion": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MetalLbMode": {
+      "enum": [
+        "l2"
+      ],
+      "type": "string"
+    },
+    "MetalLbSection": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "mode": {
+          "$ref": "#/$defs/MetalLbMode",
+          "default": "l2"
+        },
+        "pools": {
+          "items": {
+            "$ref": "#/$defs/IpAddressPool"
+          },
+          "type": "array"
+        },
+        "version": {
+          "default": "v0.16.2",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "MtlsMode": {
+      "enum": [
+        "STRICT",
+        "PERMISSIVE"
+      ],
+      "type": "string"
+    },
+    "NetworkMode": {
+      "enum": [
+        "static"
+      ],
+      "type": "string"
+    },
+    "NetworkSection": {
+      "additionalProperties": false,
+      "properties": {
+        "apiVIP": {
+          "format": "ipv4",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cidr": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "dhcpRange": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dns": {
+          "items": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "gateway": {
+          "format": "ipv4",
+          "type": "string"
+        },
+        "mode": {
+          "$ref": "#/$defs/NetworkMode"
+        },
+        "vlan": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "cidr",
+        "gateway",
+        "dns"
+      ],
+      "type": "object"
+    },
+    "NodeDefaults": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "diskGiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memoryMiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cpu",
+        "memoryMiB",
+        "diskGiB"
+      ],
+      "type": "object"
+    },
+    "OsSection": {
+      "additionalProperties": false,
+      "properties": {
+        "arch": {
+          "$ref": "#/$defs/Arch"
+        },
+        "distro": {
+          "$ref": "#/$defs/Distro"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "distro",
+        "version",
+        "arch"
+      ],
+      "type": "object"
+    },
+    "ProxmoxSection": {
+      "additionalProperties": false,
+      "properties": {
+        "bridge": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "nodes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "storage": {
+          "type": "string"
+        },
+        "tlsFingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokenId": {
+          "type": "string"
+        },
+        "tokenSecret": {
+          "$ref": "#/$defs/SecretRef"
+        }
+      },
+      "required": [
+        "endpoint",
+        "tokenId",
+        "tokenSecret",
+        "storage",
+        "bridge",
+        "nodes"
+      ],
+      "type": "object"
+    },
+    "SecretRef": {
+      "anyOf": [
+        {
+          "properties": {
+            "env": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "env"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "file"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "keyring": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "keyring"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ServerNode": {
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "diskGiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "dns": {
+          "items": {
+            "format": "ipv4",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ip": {
+          "$ref": "#/$defs/IpNet"
+        },
+        "memoryMiB": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "proxmoxNode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vmid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "ip"
+      ],
+      "type": "object"
+    },
+    "ServersSection": {
+      "additionalProperties": false,
+      "properties": {
+        "defaults": {
+          "$ref": "#/$defs/NodeDefaults"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/ServerNode"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "defaults",
+        "nodes"
+      ],
+      "type": "object"
+    },
+    "SshSection": {
+      "additionalProperties": false,
+      "properties": {
+        "extraAuthorizedKeys": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fingerprint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "privateKeyFile": {
+          "type": "string"
+        },
+        "publicKeyFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "useAgent": {
+          "default": true,
+          "type": "boolean"
+        },
+        "user": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "user",
+        "privateKeyFile"
+      ],
+      "type": "object"
+    },
+    "TemplateSection": {
+      "additionalProperties": false,
+      "properties": {
+        "autoCreate": {
+          "default": true,
+          "type": "boolean"
+        },
+        "imageChecksum": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "imageFile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "imageUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "vmid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "vmid"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "$ref": "#/$defs/AgentsSection"
+    },
+    "apiVersion": {
+      "type": "string"
+    },
+    "cluster": {
+      "$ref": "#/$defs/ClusterSection"
+    },
+    "istio": {
+      "$ref": "#/$defs/IstioSection",
+      "default": {
+        "enabled": false,
+        "ingressGateway": {
+          "enabled": true
+        },
+        "mtls": "PERMISSIVE",
+        "profile": "default",
+        "version": "1.32.0"
+      }
+    },
+    "k3s": {
+      "$ref": "#/$defs/K3sSection",
+      "default": {
+        "disable": [
+          "servicelb",
+          "traefik"
+        ],
+        "etcdSnapshots": {
+          "retention": 10,
+          "schedule": "0 */6 * * *"
+        },
+        "secretsEncryption": true
+      }
+    },
+    "meta": {
+      "$ref": "#/$defs/Meta",
+      "default": {
+        "schemaVersion": 1
+      }
+    },
+    "metallb": {
+      "$ref": "#/$defs/MetalLbSection",
+      "default": {
+        "enabled": false,
+        "mode": "l2",
+        "version": "v0.16.2"
+      }
+    },
+    "network": {
+      "$ref": "#/$defs/NetworkSection"
+    },
+    "os": {
+      "$ref": "#/$defs/OsSection"
+    },
+    "proxmox": {
+      "$ref": "#/$defs/ProxmoxSection"
+    },
+    "servers": {
+      "$ref": "#/$defs/ServersSection"
+    },
+    "ssh": {
+      "$ref": "#/$defs/SshSection"
+    },
+    "template": {
+      "$ref": "#/$defs/TemplateSection"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "cluster",
+    "proxmox",
+    "os",
+    "template",
+    "network",
+    "servers",
+    "agents",
+    "ssh"
+  ],
+  "title": "ClusterConfig",
+  "type": "object"
+}
