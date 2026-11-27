@@ -1235,7 +1235,7 @@ fn check_unique(report: &mut ValidationReport, code: &str, path: &str, values: &
     }
 }
 
-fn v4_net(net: &IpNet) -> Option<Ipv4Net> {
+pub(crate) fn v4_net(net: &IpNet) -> Option<Ipv4Net> {
     match net {
         IpNet::V4(net) => Some(*net),
         IpNet::V6(_) => None,
@@ -1249,20 +1249,20 @@ fn nets_overlap(a: Ipv4Net, b: Ipv4Net) -> bool {
     )
 }
 
-fn ranges_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
+pub(crate) fn ranges_overlap(a: (u32, u32), b: (u32, u32)) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
-fn ip_in_range(ip: Ipv4Addr, start: Ipv4Addr, end: Ipv4Addr) -> bool {
+pub(crate) fn ip_in_range(ip: Ipv4Addr, start: Ipv4Addr, end: Ipv4Addr) -> bool {
     let ip = u32::from(ip);
     ip >= u32::from(start) && ip <= u32::from(end)
 }
 
-fn range_size(start: Ipv4Addr, end: Ipv4Addr) -> u64 {
+pub(crate) fn range_size(start: Ipv4Addr, end: Ipv4Addr) -> u64 {
     u64::from(u32::from(end) - u32::from(start)) + 1
 }
 
-fn parse_ip_range(raw: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+pub(crate) fn parse_ip_range(raw: &str) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     if let Some((start, end)) = raw.split_once('-') {
         let start: Ipv4Addr = start
             .trim()
