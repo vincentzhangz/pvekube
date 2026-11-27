@@ -7,7 +7,7 @@ pub mod client;
 pub mod tls;
 pub mod types;
 
-pub use api::{DOWNLOAD_CONTENT_IMPORT, Params, ProxmoxApi};
+pub use api::{DOWNLOAD_CONTENT_IMPORT, DownloadUrlRequest, Params, ProxmoxApi};
 pub use client::{Auth, ProxmoxClient, ProxmoxError};
 pub use tls::{normalize_fingerprint, sha256_hex};
 pub use types::{

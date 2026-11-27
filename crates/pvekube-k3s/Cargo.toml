@@ -8,7 +8,19 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+pvekube-core.workspace = true
+pvekube-proxmox.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+
 k8s-openapi.workspace = true
 kube.workspace = true
 rustls.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

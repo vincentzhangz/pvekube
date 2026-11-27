@@ -2,6 +2,8 @@
 //! client wrapper already fixes the `k8s-openapi` version and crypto provider.
 
 pub mod client;
+pub mod params;
+pub mod phases;
 
 pub use client::{K3sClient, K3sError};
 

@@ -92,6 +92,9 @@ pub trait ProxmoxApi: Send + Sync {
     /// Destroy a VM. Returns the task UPID.
     async fn delete_qemu(&self, node: &str, vmid: u32) -> Result<String, ProxmoxError>;
 
+    /// Convert a VM into a template. Returns the task UPID.
+    async fn create_template(&self, node: &str, vmid: u32) -> Result<String, ProxmoxError>;
+
     /// Ping the qemu guest agent. Succeeds only when the VM is running and
     /// the agent is answering; callers poll until it stops erroring.
     async fn guest_agent_ping(&self, node: &str, vmid: u32) -> Result<(), ProxmoxError>;
@@ -221,6 +224,11 @@ impl ProxmoxApi for ProxmoxClient {
 
     async fn delete_qemu(&self, node: &str, vmid: u32) -> Result<String, ProxmoxError> {
         self.delete(&format!("/nodes/{node}/qemu/{vmid}")).await
+    }
+
+    async fn create_template(&self, node: &str, vmid: u32) -> Result<String, ProxmoxError> {
+        self.post(&format!("/nodes/{node}/qemu/{vmid}/template"), &[])
+            .await
     }
 
     async fn guest_agent_ping(&self, node: &str, vmid: u32) -> Result<(), ProxmoxError> {

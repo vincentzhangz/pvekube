@@ -1,0 +1,583 @@
+//! Pure builders for Proxmox API parameters, cloud-init values, and the
+//! commands/units executed on nodes. Everything here is deterministic from
+//! config + resolved nodes, which makes it unit-testable without mocks.
+
+use pvekube_core::catalog::CloudImage;
+use pvekube_core::config::ClusterConfig;
+use pvekube_core::plan::ResolvedNode;
+use pvekube_proxmox::Params;
+
+/// `user@host` style display of an SSH target.
+pub struct SshUserInfo<'a> {
+    pub user: &'a str,
+}
+
+/// Proxmox `download-url` filename for a catalog image.
+pub fn image_filename(image: &CloudImage) -> String {
+    image
+        .url
+        .rsplit('/')
+        .next()
+        .unwrap_or("cloud-image.qcow2")
+        .to_owned()
+}
+
+/// qemu parameters creating the golden template VM (UEFI/q35, virtio-scsi,
+/// guest agent, no disk yet — the image is imported next).
+pub fn template_create_params(config: &ClusterConfig, image: &CloudImage) -> Params {
+    let storage = &config.proxmox.storage;
+    let bridge = &config.proxmox.bridge;
+    let filename = image_filename(image);
+    params(vec![
+        (
+            "name",
+            format!("pvekube-template-{}", config.os.distro.as_str()),
+        ),
+        ("ostype", "l26".to_owned()),
+        ("machine", "q35".to_owned()),
+        ("bios", "ovmf".to_owned()),
+        ("efidisk0", format!("{storage}:1")),
+        ("cores", config.servers.defaults.cpu.to_string()),
+        ("memory", config.servers.defaults.memory_mib.to_string()),
+        ("scsihw", "virtio-scsi-pci".to_owned()),
+        (
+            "scsi0",
+            format!("{storage}:0,import-from={storage}:import/{filename}"),
+        ),
+        ("ide2", format!("{storage}:cloudinit")),
+        ("agent", "1".to_owned()),
+        ("net0", format!("virtio,bridge={bridge}")),
+        ("boot", "order=scsi0".to_owned()),
+        ("serial0", "socket".to_owned()),
+        ("vga", "serial0".to_owned()),
+        ("template", "1".to_owned()),
+        (
+            "tags",
+            format!(
+                "pvekube,role=template,os={}-{},arch={}",
+                config.os.distro.as_str(),
+                config.os.version,
+                config.os.arch.as_str()
+            ),
+        ),
+    ])
+}
+
+/// qemu clone parameters for one resolved node.
+pub fn clone_params(config: &ClusterConfig, node: &ResolvedNode, _new_vmid: u32) -> Params {
+    params(vec![
+        ("name", node.name.clone()),
+        (
+            "target",
+            node.proxmox_node
+                .clone()
+                .unwrap_or_else(|| config.proxmox.nodes[0].clone()),
+        ),
+        ("cores", node.cpu.to_string()),
+        ("memory", node.memory_mib.to_string()),
+        ("balloon", "0".to_owned()),
+        ("net0", format!("virtio,bridge={}", config.proxmox.bridge)),
+        ("tags", node_tags(config, node)),
+    ])
+}
+
+/// Cloud-init parameters applied post-clone (user, SSH key, static IP).
+pub fn cloud_init_params(
+    config: &ClusterConfig,
+    node: &ResolvedNode,
+    ssh_public_key: &str,
+) -> Params {
+    let gateway = config.network.gateway;
+    let ip = node.ip.addr();
+    let prefix = node.ip.prefix_len();
+    let dns: Vec<String> = node
+        .dns
+        .iter()
+        .map(|ip| ip.to_string())
+        .chain(config.network.dns.iter().map(|ip| ip.to_string()))
+        .collect();
+    let nameserver = dns.first().cloned().unwrap_or_else(|| gateway.to_string());
+    params(vec![
+        ("ciuser", config.ssh.user.clone()),
+        ("sshkeys", url_encode(ssh_public_key)),
+        ("ipconfig0", format!("ip={ip}/{prefix},gw={gateway}")),
+        ("nameserver", nameserver),
+    ])
+}
+
+/// Ownership tags for a node VM.
+pub fn node_tags(config: &ClusterConfig, node: &ResolvedNode) -> String {
+    format!(
+        "pvekube,cluster={},role={}",
+        config.cluster.name,
+        node.role.as_str()
+    )
+}
+
+/// k3s release asset name for the target architecture.
+pub fn k3s_asset_name(arch: pvekube_core::config::Arch) -> &'static str {
+    match arch {
+        pvekube_core::config::Arch::Amd64 => "k3s",
+        pvekube_core::config::Arch::Arm64 => "k3s-arm64",
+    }
+}
+
+/// k3s checksums file for the target architecture.
+pub fn k3s_checksum_asset(arch: pvekube_core::config::Arch) -> &'static str {
+    match arch {
+        pvekube_core::config::Arch::Amd64 => "sha256sums-amd64.txt",
+        pvekube_core::config::Arch::Arm64 => "sha256sums-arm64.txt",
+    }
+}
+
+/// Download URL for the pinned k3s binary.
+pub fn k3s_download_url(version: &str, arch: pvekube_core::config::Arch) -> String {
+    format!(
+        "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
+        k3s_asset_name(arch)
+    )
+}
+
+/// Server-arg set for the k3s service. `first_server` controls
+/// `--cluster-init`; SANs include the API VIP when configured.
+pub fn k3s_server_args(
+    config: &ClusterConfig,
+    node: &ResolvedNode,
+    first_server: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "server".to_owned(),
+        "--write-kubeconfig=/etc/rancher/k3s/k3s.yaml".to_owned(),
+        "--write-kubeconfig-mode=600".to_owned(),
+        "--node-name".to_owned(),
+        node.name.clone(),
+        format!("--node-ip={}", node.ip.addr()),
+        format!("--tls-san={}", node.ip.addr()),
+    ];
+    if let Some(vip) = config.network.api_vip {
+        args.push(format!("--tls-san={vip}"));
+    }
+    if first_server {
+        args.push("--cluster-init".to_owned());
+    }
+    if config.k3s.secrets_encryption {
+        args.push("--secrets-encryption".to_owned());
+    }
+    for disabled in &config.k3s.disable {
+        args.push(format!("--disable={disabled}"));
+    }
+    args
+}
+
+/// Agent-arg set for the k3s service.
+pub fn k3s_agent_args(_config: &ClusterConfig, node: &ResolvedNode, server_ip: &str) -> Vec<String> {
+    vec![
+        "agent".to_owned(),
+        "--node-name".to_owned(),
+        node.name.clone(),
+        format!("--node-ip={}", node.ip.addr()),
+        format!("--server=https://{server_ip}:6443"),
+    ]
+}
+
+/// Render the k3s systemd unit (k3s' standard shape; installed directly —
+/// no `curl | sh`).
+pub fn k3s_service_unit(args: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("[Unit]\n");
+    out.push_str("Description=Lightweight Kubernetes\n");
+    out.push_str("Documentation=https://k3s.io\n");
+    out.push_str("Wants=network-online.target\n");
+    out.push_str("After=network-online.target\n\n");
+    out.push_str("[Service]\n");
+    out.push_str("Type=exec\n");
+    out.push_str("EnvironmentFile=-/etc/default/k3s\n");
+    out.push_str("KillMode=process\n");
+    out.push_str("Delegate=yes\n");
+    out.push_str("LimitNOFILE=infinity\n");
+    out.push_str("Restart=always\n");
+    out.push_str("RestartSec=5\n");
+    out.push_str("ExecStartPre=/bin/sh -c '! /usr/bin/systemctl is-active --quiet k3s-killall'\n");
+    out.push_str(
+        "ExecStartPre=/bin/sh -c '! /usr/bin/systemctl is-active --quiet k3s-killall.service'\n",
+    );
+    out.push_str(&format!(
+        "ExecStart=/usr/local/bin/k3s {}\n",
+        args.join(" ")
+    ));
+    out.push('\n');
+    out.push_str("[Install]\n");
+    out.push_str("WantedBy=multi-user.target\n");
+    out
+}
+
+/// OS preparation commands for Debian-family nodes (the v1 tested set).
+/// Each command runs with passwordless sudo via cloud-init.
+pub fn os_prep_commands(is_server: bool) -> Vec<String> {
+    let mut commands = vec![
+        "sudo -n modprobe overlay".to_owned(),
+        "sudo -n modprobe br_netfilter".to_owned(),
+        "printf 'overlay\\nbr_netfilter\\n' | sudo -n tee /etc/modules-load.d/pvekube.conf >/dev/null".to_owned(),
+        "printf 'net.ipv4.ip_forward=1\\nnet.ipv6.conf.all.forwarding=1\\nnet.bridge.bridge-nf-call-iptables=1\\n' | sudo -n tee /etc/sysctl.d/pvekube.conf >/dev/null".to_owned(),
+        "sudo -n sysctl --system >/dev/null".to_owned(),
+        "sudo -n swapoff -a".to_owned(),
+        "sudo -n sed -i.bak-pvekube '/\\sswap\\s/s/^/#/' /etc/fstab".to_owned(),
+        "sudo -n apt-get update -qq".to_owned(),
+        "sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates".to_owned(),
+    ];
+    if is_server {
+        // etcd + API server + flannel + MetalLB speaker ports (PRD 7.3).
+        commands.push(
+            "if command -v ufw >/dev/null 2>&1; then sudo -n ufw allow 6443/tcp 2379:2380/tcp 10250/tcp 8472/udp; fi".to_owned(),
+        );
+    } else {
+        commands.push(
+            "if command -v ufw >/dev/null 2>&1; then sudo -n ufw allow 10250/tcp 8472/udp; fi"
+                .to_owned(),
+        );
+    }
+    commands
+}
+
+/// Install commands for the k3s binary: download pinned release, verify the
+/// published checksum, install to /usr/local/bin.
+pub fn k3s_install_commands(
+    config: &ClusterConfig,
+    download_url: &str,
+    checksums_url: &str,
+    asset: &str,
+) -> Vec<String> {
+    let version = &config.cluster.k3s_version;
+    vec![
+        "sudo -n mkdir -p /var/lib/rancher/k3s/agent/etc /etc/rancher/k3s /usr/local/bin"
+            .to_owned(),
+        format!("curl -fsSL --retry 5 --retry-delay 3 -o /tmp/k3s '{download_url}'"),
+        format!("curl -fsSL --retry 5 --retry-delay 3 -o /tmp/k3s.sums '{checksums_url}'"),
+        format!("grep ' {asset}$' /tmp/k3s.sums | awk '{{print $1}}' > /tmp/k3s.expected-sha"),
+        "echo \"$(cat /tmp/k3s.expected-sha)  /tmp/k3s\" | sha256sum -c -".to_owned(),
+        "sudo -n install -m 755 /tmp/k3s /usr/local/bin/k3s".to_owned(),
+        "rm -f /tmp/k3s /tmp/k3s.sums /tmp/k3s.expected-sha".to_owned(),
+        format!("echo {version} | sudo -n tee /var/lib/rancher/k3s/version >/dev/null"),
+    ]
+}
+
+/// Rewrite the stock k3s kubeconfig for the operator machine: point at the
+/// API endpoint and rename cluster/user/context to the cluster name.
+pub fn rewrite_kubeconfig(
+    raw: &str,
+    cluster_name: &str,
+    api_endpoint: &str,
+) -> Result<String, String> {
+    let mut value: serde_json::Value = serde_yaml_ng::from_str(raw)
+        .map_err(|error| format!("k3s kubeconfig is not valid YAML: {error}"))?;
+    let clusters = value
+        .get_mut("clusters")
+        .and_then(|v| v.as_array_mut())
+        .ok_or("kubeconfig has no clusters")?;
+    for cluster in clusters {
+        if let Some(entry) = cluster.get_mut("cluster").and_then(|v| v.as_object_mut()) {
+            entry.insert(
+                "server".to_owned(),
+                serde_json::Value::String(api_endpoint.to_owned()),
+            );
+        }
+        if cluster.get("name").and_then(|v| v.as_str()).is_some() {
+            cluster["name"] = serde_json::Value::String(cluster_name.to_owned());
+        }
+    }
+    if let Some(users) = value.get_mut("users").and_then(|v| v.as_array_mut()) {
+        for user in users {
+            if user.get("name").and_then(|v| v.as_str()).is_some() {
+                user["name"] = serde_json::Value::String(cluster_name.to_owned());
+            }
+        }
+    }
+    if let Some(contexts) = value.get_mut("contexts").and_then(|v| v.as_array_mut()) {
+        for context in contexts {
+            if context.get("name").and_then(|v| v.as_str()).is_some() {
+                context["name"] = serde_json::Value::String(cluster_name.to_owned());
+            }
+            if let Some(inner) = context.get_mut("context").and_then(|v| v.as_object_mut()) {
+                inner.insert(
+                    "cluster".to_owned(),
+                    serde_json::Value::String(cluster_name.to_owned()),
+                );
+                inner.insert(
+                    "user".to_owned(),
+                    serde_json::Value::String(cluster_name.to_owned()),
+                );
+            }
+        }
+    }
+    if let Some(current) = value.get_mut("current-context") {
+        *current = serde_json::Value::String(cluster_name.to_owned());
+    }
+    serde_yaml_ng::to_string(&value)
+        .map_err(|error| format!("failed to render kubeconfig: {error}"))
+}
+
+fn params(entries: Vec<(&'static str, String)>) -> Params {
+    entries
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
+}
+
+/// Proxmox cloud-init expects the sshkeys value percent-encoded.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvekube_core::config::{
+        AgentsSection, Arch, ClusterSection, Distro, IstioSection, K3sSection, MetalLbSection,
+        NetworkMode, NetworkSection, NodeDefaults, OsSection, ProxmoxSection, SecretRef,
+        ServersSection, SshSection, TemplateSection,
+    };
+    use std::net::Ipv4Addr;
+
+    fn config() -> ClusterConfig {
+        ClusterConfig {
+            api_version: pvekube_core::config::API_VERSION.to_owned(),
+            meta: Default::default(),
+            cluster: ClusterSection {
+                name: "prod".to_owned(),
+                k3s_version: "v1.37.2+k3s1".to_owned(),
+                cluster_cidr: "10.42.0.0/16".parse().expect("cidr"),
+                service_cidr: "10.43.0.0/16".parse().expect("cidr"),
+            },
+            proxmox: ProxmoxSection {
+                endpoint: "https://pve.example.lan:8006".to_owned(),
+                token_id: "pvekube@pve!installer".to_owned(),
+                token_secret: SecretRef::Env {
+                    env: "PVE_TOKEN".to_owned(),
+                },
+                tls_fingerprint: None,
+                storage: "local-lvm".to_owned(),
+                bridge: "vmbr0".to_owned(),
+                nodes: vec!["pve1".to_owned()],
+            },
+            os: OsSection {
+                distro: Distro::Debian,
+                version: "12".to_owned(),
+                arch: Arch::Amd64,
+            },
+            template: TemplateSection {
+                vmid: 9000,
+                auto_create: true,
+                image_file: None,
+                image_url: None,
+                image_checksum: None,
+            },
+            network: NetworkSection {
+                mode: NetworkMode::Static,
+                cidr: "192.168.10.0/24".parse().expect("cidr"),
+                gateway: Ipv4Addr::new(192, 168, 10, 1),
+                dns: vec![Ipv4Addr::new(192, 168, 10, 1)],
+                api_vip: Some(Ipv4Addr::new(192, 168, 10, 50)),
+                dhcp_range: None,
+                vlan: None,
+            },
+            servers: ServersSection {
+                defaults: NodeDefaults {
+                    cpu: 2,
+                    memory_mib: 2048,
+                    disk_gib: 30,
+                },
+                nodes: vec![],
+            },
+            agents: AgentsSection {
+                defaults: NodeDefaults {
+                    cpu: 2,
+                    memory_mib: 4096,
+                    disk_gib: 60,
+                },
+                count: Some(1),
+                ip_range: Some("192.168.10.21-192.168.10.30".to_owned()),
+                nodes: Vec::new(),
+                overrides: Vec::new(),
+            },
+            ssh: SshSection {
+                user: "kube".to_owned(),
+                private_key_file: "~/.ssh/id_ed25519".into(),
+                public_key_file: None,
+                fingerprint: None,
+                use_agent: true,
+                extra_authorized_keys: Vec::new(),
+            },
+            k3s: K3sSection::default(),
+            metallb: MetalLbSection::default(),
+            istio: IstioSection::default(),
+        }
+    }
+
+    fn server_node() -> ResolvedNode {
+        ResolvedNode {
+            name: "k3s-server-1".to_owned(),
+            role: pvekube_core::plan::NodeRole::Server,
+            ip: "192.168.10.11/24".parse().expect("ip"),
+            dns: vec![],
+            cpu: 2,
+            memory_mib: 2048,
+            disk_gib: 30,
+            proxmox_node: Some("pve1".to_owned()),
+            vmid: None,
+        }
+    }
+
+    #[test]
+    fn template_params_use_q35_uefi_and_import_from() {
+        let config = config();
+        let image = pvekube_core::catalog::cloud_image(&Distro::Debian, "12", &Arch::Amd64)
+            .expect("catalog image");
+        let params = template_create_params(&config, image);
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .expect("param")
+        };
+        assert_eq!(get("machine"), "q35");
+        assert_eq!(get("bios"), "ovmf");
+        assert_eq!(get("efidisk0"), "local-lvm:1");
+        assert_eq!(get("ide2"), "local-lvm:cloudinit");
+        assert_eq!(get("template"), "1");
+        assert!(
+            get("scsi0").contains("import-from=local-lvm:import/debian-12-generic-amd64.qcow2")
+        );
+        let tags = get("tags");
+        assert!(tags.contains("pvekube") && tags.contains("role=template"));
+    }
+
+    #[test]
+    fn cloud_init_sets_user_key_and_static_ip() {
+        let config = config();
+        let node = server_node();
+        let params = cloud_init_params(&config, &node, "ssh-ed25519 AAA abc@host");
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .expect("param")
+        };
+        assert_eq!(get("ciuser"), "kube");
+        assert_eq!(get("ipconfig0"), "ip=192.168.10.11/24,gw=192.168.10.1");
+        assert_eq!(get("nameserver"), "192.168.10.1");
+        // Spaces in the public key must be percent-encoded.
+        assert_eq!(get("sshkeys"), "ssh-ed25519%20AAA%20abc%40host");
+    }
+
+    #[test]
+    fn clone_params_pin_target_and_tags() {
+        let config = config();
+        let node = server_node();
+        let params = clone_params(&config, &node, 101);
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .expect("param")
+        };
+        assert_eq!(get("name"), "k3s-server-1");
+        assert_eq!(get("target"), "pve1");
+        assert_eq!(get("tags"), "pvekube,cluster=prod,role=server");
+        assert_eq!(get("memory"), "2048");
+    }
+
+    #[test]
+    fn server_args_include_cluster_init_tls_sans_and_disabled_addons() {
+        let config = config();
+        let node = server_node();
+        let args = k3s_server_args(&config, &node, true);
+        let joined = args.join(" ");
+        assert!(args.contains(&"--cluster-init".to_owned()));
+        assert!(joined.contains("--tls-san=192.168.10.50"));
+        assert!(joined.contains("--tls-san=192.168.10.11"));
+        assert!(joined.contains("--disable=servicelb"));
+        assert!(joined.contains("--disable=traefik"));
+        assert!(joined.contains("--secrets-encryption"));
+        assert!(joined.contains("--node-ip=192.168.10.11"));
+    }
+
+    #[test]
+    fn agent_args_point_at_the_server() {
+        let config = config();
+        let mut node = server_node();
+        node.name = "k3s-agent-1".to_owned();
+        node.ip = "192.168.10.21/24".parse().expect("ip");
+        let args = k3s_agent_args(&config, &node, "192.168.10.11");
+        assert!(args.contains(&"agent".to_owned()));
+        assert!(args.contains(&"--server=https://192.168.10.11:6443".to_owned()));
+    }
+
+    #[test]
+    fn install_commands_verify_the_checksum_before_installing() {
+        let config = config();
+        let commands = k3s_install_commands(
+            &config,
+            "https://github.com/k3s-io/k3s/releases/download/v1.37.2+k3s1/k3s",
+            "https://github.com/k3s-io/k3s/releases/download/v1.37.2+k3s1/sha256sums-amd64.txt",
+            "k3s",
+        );
+        let sha_check = commands
+            .iter()
+            .find(|c| c.contains("sha256sum -c"))
+            .expect("checksum check");
+        assert!(sha_check.contains("/tmp/k3s.expected-sha"));
+        // Install only happens after the check.
+        let install_pos = commands
+            .iter()
+            .position(|c| c.contains("install -m 755"))
+            .expect("install");
+        let check_pos = commands
+            .iter()
+            .position(|c| c.contains("sha256sum -c"))
+            .expect("check");
+        assert!(check_pos < install_pos);
+    }
+
+    #[test]
+    fn os_prep_covers_modules_sysctl_swap_and_firewall() {
+        let server = os_prep_commands(true).join("\n");
+        let agent = os_prep_commands(false).join("\n");
+        assert!(server.contains("modprobe br_netfilter"));
+        assert!(server.contains("ip_forward=1"));
+        assert!(server.contains("swapoff -a"));
+        assert!(server.contains("ufw allow 6443/tcp"));
+        assert!(!agent.contains("6443/tcp"));
+        assert!(agent.contains("8472/udp"));
+    }
+
+    #[test]
+    fn service_unit_execs_the_binary_with_args() {
+        let unit = k3s_service_unit(&["server".to_owned(), "--cluster-init".to_owned()]);
+        assert!(unit.contains("ExecStart=/usr/local/bin/k3s server --cluster-init"));
+        assert!(unit.contains("WantedBy=multi-user.target"));
+    }
+
+    #[test]
+    fn kubeconfig_rewrite_points_at_endpoint_and_renames_context() {
+        let raw = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\ncontexts:\n- context:\n    cluster: default\n    user: default\n  name: default\ncurrent-context: default\nkind: Config\nusers:\n- name: default\n  user:\n    token: secret-token\n";
+        let rewritten =
+            rewrite_kubeconfig(raw, "prod", "https://192.168.10.11:6443").expect("rewrite");
+        assert!(rewritten.contains("server: https://192.168.10.11:6443"));
+        assert!(rewritten.contains("name: prod"));
+        assert!(!rewritten.contains("127.0.0.1:6443"));
+        // The credentials must survive the rewrite untouched.
+        assert!(rewritten.contains("secret-token"));
+    }
+}

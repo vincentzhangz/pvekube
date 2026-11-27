@@ -2162,6 +2162,7 @@ dependencies = [
 name = "pvekube-core"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "ipnet",
  "schemars",
  "semver",
@@ -2173,6 +2174,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "url",
 ]
 
@@ -2180,10 +2182,17 @@ dependencies = [
 name = "pvekube-k3s"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "k8s-openapi",
  "kube",
+ "pvekube-core",
+ "pvekube-proxmox",
  "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -3197,6 +3206,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
