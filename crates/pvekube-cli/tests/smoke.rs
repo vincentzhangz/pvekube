@@ -46,3 +46,46 @@ fn k3s_client_is_send_and_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<pvekube_k3s::K3sClient>();
 }
+
+#[test]
+fn plan_resolves_fixture_nodes_as_json() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pvekube"))
+        .args([
+            "plan",
+            "-c",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../pvekube-core/tests/fixtures/cluster.yaml"
+            ),
+            "--json",
+        ])
+        .output()
+        .expect("pvekube runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("plan is JSON");
+    assert_eq!(plan["servers"], 3);
+    assert_eq!(plan["agents"], 3);
+    assert_eq!(plan["templateVmid"], 9000);
+    let names: Vec<&str> = plan["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .map(|node| node["name"].as_str().expect("name"))
+        .collect();
+    assert_eq!(names[0], "k3s-server-1");
+    assert_eq!(names.last(), Some(&"k3s-agent-3"));
+}
+
+#[test]
+fn plan_requires_config() {
+    let output = Command::new(env!("CARGO_BIN_EXE_pvekube"))
+        .arg("plan")
+        .output()
+        .expect("pvekube runs");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--config is required"));
+}
