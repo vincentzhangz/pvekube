@@ -5,11 +5,12 @@
 //! Phases capture their dependencies at construction; tests inject
 //! `Arc<dyn ProxmoxApi>` mocks and scripted session factories.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use pvekube_core::catalog::{self, CloudImage};
+use pvekube_core::catalog::{self, ChecksumAlgorithm, CloudImage};
 use pvekube_core::config::ClusterConfig;
 use pvekube_core::events::EventBus;
 use pvekube_core::phase::{Phase, PhaseError};
@@ -23,23 +24,209 @@ use tokio::sync::Mutex;
 
 use crate::params;
 
+/// Where the golden template's disk image comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// Pinned catalog entry (the default).
+    Catalog(&'static CloudImage),
+    /// A vendor URL pinned by a digest (`template.imageUrl`).
+    Url {
+        url: String,
+        checksum: String,
+        algorithm: ChecksumAlgorithm,
+    },
+    /// A local disk image (`template.imageFile` or `up --image-file`).
+    File {
+        path: PathBuf,
+        checksum: String,
+        algorithm: ChecksumAlgorithm,
+    },
+}
+
+impl ImageSource {
+    /// File name the image is known by on the Proxmox side.
+    pub fn filename(&self) -> String {
+        match self {
+            Self::Catalog(image) => params::image_filename(image),
+            Self::Url { url, .. } => url
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("cloud-image.qcow2")
+                .to_owned(),
+            Self::File { path, .. } => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("cloud-image.qcow2")
+                .to_owned(),
+        }
+    }
+
+    pub fn checksum(&self) -> &str {
+        match self {
+            Self::Catalog(image) => image.checksum,
+            Self::Url { checksum, .. } | Self::File { checksum, .. } => checksum,
+        }
+    }
+
+    pub fn checksum12(&self) -> &str {
+        params::checksum12(self.checksum())
+    }
+
+    pub fn algorithm(&self) -> ChecksumAlgorithm {
+        match self {
+            Self::Catalog(image) => image.algorithm,
+            Self::Url { algorithm, .. } | Self::File { algorithm, .. } => *algorithm,
+        }
+    }
+
+    /// Vendor URL, when Proxmox can fetch the image itself.
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Catalog(image) => Some(image.url),
+            Self::Url { url, .. } => Some(url),
+            Self::File { .. } => None,
+        }
+    }
+
+    /// Local file, when the image has to be pushed to the node.
+    pub fn local_path(&self) -> Option<&Path> {
+        match self {
+            Self::File { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// Infer the digest algorithm from its length: 64 → sha256, 128 → sha512.
+pub fn checksum_algorithm(checksum: &str) -> Result<ChecksumAlgorithm, PhaseError> {
+    match checksum.len() {
+        64 => Ok(ChecksumAlgorithm::Sha256),
+        128 => Ok(ChecksumAlgorithm::Sha512),
+        other => Err(PhaseError::Fatal(format!(
+            "checksum {checksum:?} is {other} hex characters; expected 64 (sha256) or 128 (sha512)"
+        ))),
+    }
+}
+
+/// Resolve the image the template is built from: run override →
+/// `template.imageFile` → `template.imageUrl` → catalog entry.
+pub fn resolve_image_source(
+    config: &ClusterConfig,
+    override_file: Option<&Path>,
+) -> Result<ImageSource, PhaseError> {
+    if let Some(path) = override_file {
+        return file_source(config, path);
+    }
+    if let Some(path) = &config.template.image_file {
+        if config.template.image_url.is_some() {
+            return Err(PhaseError::Fatal(
+                "template.imageFile and template.imageUrl are mutually exclusive".to_owned(),
+            ));
+        }
+        return file_source(config, path);
+    }
+    if let Some(url) = &config.template.image_url {
+        let checksum = config.template.image_checksum.clone().ok_or_else(|| {
+            PhaseError::Fatal("template.imageUrl needs template.imageChecksum".to_owned())
+        })?;
+        let algorithm = checksum_algorithm(&checksum)?;
+        return Ok(ImageSource::Url {
+            url: url.clone(),
+            checksum,
+            algorithm,
+        });
+    }
+    let image = catalog::cloud_image(&config.os.distro, &config.os.version, &config.os.arch)
+        .ok_or_else(|| {
+            PhaseError::Fatal(format!(
+                "no pinned cloud image for {} {}; set template.imageUrl or template.imageFile",
+                config.os.distro.as_str(),
+                config.os.version
+            ))
+        })?;
+    Ok(ImageSource::Catalog(image))
+}
+
+/// Local file source: the configured digest when there is one, else the
+/// file's own SHA-256 (hashing is cheaper than the upload that follows).
+fn file_source(config: &ClusterConfig, path: &Path) -> Result<ImageSource, PhaseError> {
+    if !path.exists() {
+        return Err(PhaseError::Fatal(format!(
+            "image file {} does not exist",
+            path.display()
+        )));
+    }
+    let (checksum, algorithm) = match &config.template.image_checksum {
+        Some(checksum) => (checksum.clone(), checksum_algorithm(checksum)?),
+        None => (sha256_file(path)?, ChecksumAlgorithm::Sha256),
+    };
+    Ok(ImageSource::File {
+        path: path.to_owned(),
+        checksum,
+        algorithm,
+    })
+}
+
+fn sha256_file(path: &Path) -> Result<String, PhaseError> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        PhaseError::Fatal(format!(
+            "cannot open image file {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| {
+            PhaseError::Fatal(format!(
+                "cannot read image file {}: {error}",
+                path.display()
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest.iter() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    Ok(hex)
+}
+
 /// Shared handles every phase reads from.
 pub struct ProvisionContext {
     pub config: ClusterConfig,
     pub plan: ClusterPlan,
     pub proxmox: Arc<dyn ProxmoxApi>,
+    /// SSH to the Proxmox nodes themselves; only the pre-8.1 import
+    /// fallback uses it.
+    pub pve_ssh: Arc<dyn SshSessionFactory>,
     /// OpenSSH public key installed on every node.
     pub ssh_public_key: String,
     /// Deadline for per-node provisioning waits.
     pub node_timeout: Duration,
     /// Cluster state dir for local artifacts (kubeconfig).
     pub paths: ClusterPaths,
+    /// `up --image-file`: overrides `template.imageFile` for this run only.
+    pub image_file_override: Option<PathBuf>,
 }
 
 impl ProvisionContext {
     /// First server node (control plane) — the API endpoint and join source.
     pub fn first_server(&self) -> &ResolvedNode {
         &self.plan.servers[0]
+    }
+
+    /// Image the golden templates are built from for this run.
+    pub fn image_source(&self) -> Result<ImageSource, PhaseError> {
+        resolve_image_source(&self.config, self.image_file_override.as_deref())
     }
 }
 
@@ -48,6 +235,15 @@ impl ProvisionContext {
 #[async_trait]
 pub trait SshSessionFactory: Send + Sync {
     async fn connect(&self, node: &ResolvedNode) -> Result<Box<dyn RemoteExec>, SshError>;
+
+    /// Connect to a Proxmox node by its configured name; only the pre-8.1
+    /// `qm` import path needs it.
+    async fn connect_host(
+        &self,
+        user: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn RemoteExec>, SshError>;
 }
 
 /// russh-backed factory built from the cluster's SSH settings.
@@ -58,17 +254,38 @@ pub struct RusshSessionFactory {
     pub connect_timeout: Duration,
 }
 
-#[async_trait]
-impl SshSessionFactory for RusshSessionFactory {
-    async fn connect(&self, node: &ResolvedNode) -> Result<Box<dyn RemoteExec>, SshError> {
+impl RusshSessionFactory {
+    async fn connect_target(
+        &self,
+        user: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn RemoteExec>, SshError> {
         let (session, _event) = SshSession::connect(ConnectOptions {
-            target: SshTarget::new(&self.user, node.ip.addr().to_string(), 22),
+            target: SshTarget::new(user, host.to_owned(), port),
             auth: self.auth.clone(),
             known_hosts: self.known_hosts.clone(),
             connect_timeout: self.connect_timeout,
         })
         .await?;
         Ok(Box::new(session))
+    }
+}
+
+#[async_trait]
+impl SshSessionFactory for RusshSessionFactory {
+    async fn connect(&self, node: &ResolvedNode) -> Result<Box<dyn RemoteExec>, SshError> {
+        self.connect_target(&self.user, &node.ip.addr().to_string(), 22)
+            .await
+    }
+
+    async fn connect_host(
+        &self,
+        user: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Box<dyn RemoteExec>, SshError> {
+        self.connect_target(user, host, port).await
     }
 }
 
@@ -80,84 +297,53 @@ impl ProvisionContext {
             nodes[index % nodes.len()].clone()
         })
     }
-
-    pub fn catalog_image(&self) -> Result<&'static CloudImage, PhaseError> {
-        catalog::cloud_image(
-            &self.config.os.distro,
-            &self.config.os.version,
-            &self.config.os.arch,
-        )
-        .ok_or_else(|| {
-            PhaseError::Fatal(format!(
-                "no pinned cloud image for {} {}",
-                self.config.os.distro.as_str(),
-                self.config.os.version
-            ))
-        })
-    }
 }
 
-/// Ensure the golden template exists on Proxmox (build it when missing).
+/// Ensure the golden templates exist on Proxmox (build them when missing).
+///
+/// Under `template.strategy = migrate` there is one template on
+/// `proxmox.nodes[0]`; under `per-node` every Proxmox node gets its own
+/// (`template.vmid + index`). A template is reused as long as it exists and
+/// is tagged `pvekube` — a changed image is only picked up by
+/// `pvekube images rebuild`.
 pub struct EnsureTemplatePhase {
     pub ctx: Arc<ProvisionContext>,
 }
 
-#[async_trait]
-impl Phase for EnsureTemplatePhase {
-    fn id(&self) -> pvekube_core::events::PhaseId {
-        "ensure-template"
+impl EnsureTemplatePhase {
+    /// `(proxmox node, vmid)` pairs that must exist after this phase.
+    pub fn required_templates(&self) -> Vec<(String, u32)> {
+        self.ctx.plan.template_vmids.clone()
     }
 
-    fn timeout(&self) -> Duration {
-        Duration::from_secs(30 * 60)
-    }
-
-    async fn check(&self) -> Result<bool, PhaseError> {
-        let vmid = self.ctx.plan.template_vmid;
-        let node = &self.ctx.config.proxmox.nodes[0];
-        let image = self.ctx.catalog_image()?;
-        match self.ctx.proxmox.qemu_config(node, vmid).await {
-            Ok(config) => {
-                let tagged = config.tag_list().contains(&"pvekube");
-                if config.is_template() && tagged {
-                    // A rebuild is due only when the pinned checksum changed.
-                    if let Some(existing) = config.tags.as_ref()
-                        && existing.contains(&image.checksum[..12.min(image.checksum.len())])
-                    {
-                        return Ok(true);
-                    }
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            Err(_) => Ok(false),
+    /// Remove whatever occupies a required VMID (any state, template or
+    /// not) so the build starts from a clean id.
+    async fn clear_existing(
+        &self,
+        events: &EventBus,
+        node: &str,
+        vmid: u32,
+    ) -> Result<(), PhaseError> {
+        if self.ctx.proxmox.qemu_config(node, vmid).await.is_err() {
+            return Ok(());
         }
-    }
-
-    async fn apply(&self, events: &EventBus) -> Result<(), PhaseError> {
-        let node = &self.ctx.config.proxmox.nodes[0];
-        let vmid = self.ctx.plan.template_vmid;
-        let image = self.ctx.catalog_image()?;
-        let filename = params::image_filename(image);
-        let storage = &self.ctx.config.proxmox.storage;
-
-        events.log(
-            self.id(),
-            format!("downloading {} onto {storage} on {node}", image.url),
-        );
+        events.log(self.id(), format!("removing existing VM {vmid} on {node}"));
+        if let Ok(upid) = self.ctx.proxmox.stop_qemu(node, vmid).await
+            && let Err(error) = self
+                .ctx
+                .proxmox
+                .wait_task(&upid, self.ctx.node_timeout)
+                .await
+        {
+            events.log(
+                self.id(),
+                format!("stopping {vmid} did not complete cleanly: {error}"),
+            );
+        }
         let upid = self
             .ctx
             .proxmox
-            .download_url(&DownloadUrlRequest {
-                node,
-                storage,
-                filename: &filename,
-                url: image.url,
-                content: pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
-                checksum: image.checksum,
-                checksum_algorithm: image.algorithm.as_str(),
-            })
+            .delete_qemu(node, vmid)
             .await
             .map_err(fatal)?;
         self.ctx
@@ -165,15 +351,81 @@ impl Phase for EnsureTemplatePhase {
             .wait_task(&upid, self.ctx.node_timeout)
             .await
             .map_err(fatal)?;
+        Ok(())
+    }
 
-        events.log(self.id(), format!("creating template VM {vmid}"));
+    /// Import path for Proxmox ≥ 8.1: `download-url` for vendor URLs,
+    /// storage `upload` with `content=import` for local files, then
+    /// `import-from` when the VM is created.
+    async fn build_via_api(
+        &self,
+        events: &EventBus,
+        node: &str,
+        vmid: u32,
+        source: &ImageSource,
+    ) -> Result<(), PhaseError> {
+        let storage = &self.ctx.config.proxmox.storage;
+        let filename = source.filename();
+        if let Some(url) = source.url() {
+            events.log(
+                self.id(),
+                format!("downloading {url} onto {storage} on {node}"),
+            );
+            let upid = self
+                .ctx
+                .proxmox
+                .download_url(&DownloadUrlRequest {
+                    node,
+                    storage,
+                    filename: &filename,
+                    url,
+                    content: pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
+                    checksum: source.checksum(),
+                    checksum_algorithm: source.algorithm().as_str(),
+                })
+                .await
+                .map_err(fatal)?;
+            self.ctx
+                .proxmox
+                .wait_task(&upid, self.ctx.node_timeout)
+                .await
+                .map_err(fatal)?;
+        } else if let Some(path) = source.local_path() {
+            events.log(
+                self.id(),
+                format!("uploading {} onto {storage} on {node}", path.display()),
+            );
+            let upid = self
+                .ctx
+                .proxmox
+                .upload_image(
+                    node,
+                    storage,
+                    &filename,
+                    path,
+                    pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
+                )
+                .await
+                .map_err(fatal)?;
+            self.ctx
+                .proxmox
+                .wait_task(&upid, self.ctx.node_timeout)
+                .await
+                .map_err(fatal)?;
+        } else {
+            return Err(PhaseError::Fatal(format!(
+                "image source for {node} has neither a URL nor a local file"
+            )));
+        }
+
+        events.log(self.id(), format!("creating template VM {vmid} on {node}"));
         let upid = self
             .ctx
             .proxmox
             .create_qemu(
                 node,
                 vmid,
-                &params::template_create_params(&self.ctx.config, image),
+                &params::template_create_params(&self.ctx.config, &filename, source.checksum()),
             )
             .await
             .map_err(fatal)?;
@@ -198,30 +450,183 @@ impl Phase for EnsureTemplatePhase {
         Ok(())
     }
 
-    async fn verify(&self) -> Result<(), PhaseError> {
-        let node = &self.ctx.config.proxmox.nodes[0];
-        let config = self
+    /// Fallback for Proxmox < 8.1 (no `import-from`): fetch or upload the
+    /// image over SSH and build the VM with `qm`.
+    async fn build_via_qm(
+        &self,
+        events: &EventBus,
+        node: &str,
+        vmid: u32,
+        source: &ImageSource,
+    ) -> Result<(), PhaseError> {
+        let user = self
             .ctx
+            .config
             .proxmox
-            .qemu_config(node, self.ctx.plan.template_vmid)
+            .ssh_user
+            .clone()
+            .unwrap_or_else(|| "root".to_owned());
+        let session = self
+            .ctx
+            .pve_ssh
+            .connect_host(&user, node, 22)
             .await
-            .map_err(|error| PhaseError::Retryable(error.to_string()))?;
-        if config.is_template() {
-            Ok(())
-        } else {
-            Err(PhaseError::Retryable(format!(
-                "VM {} did not become a template",
-                self.ctx.plan.template_vmid
-            )))
+            .map_err(|error| {
+                PhaseError::Retryable(format!("ssh to Proxmox node {node} failed: {error}"))
+            })?;
+
+        let filename = source.filename();
+        let remote = format!("/tmp/{filename}");
+        let digest_tool = match source.algorithm() {
+            ChecksumAlgorithm::Sha256 => "sha256sum",
+            ChecksumAlgorithm::Sha512 => "sha512sum",
+        };
+        match source.url() {
+            Some(url) => {
+                events.log(self.id(), format!("fetching {url} on {node}"));
+                run_commands(
+                    &*session,
+                    &[
+                        format!("curl -fsSL --retry 5 -o {remote} {url}"),
+                        format!(
+                            "echo '{}  {remote}' | {digest_tool} -c -",
+                            source.checksum()
+                        ),
+                    ],
+                )
+                .await?;
+            }
+            None => {
+                let path = source
+                    .local_path()
+                    .ok_or_else(|| PhaseError::Fatal(format!("no local image for {node}")))?;
+                events.log(
+                    self.id(),
+                    format!("uploading {} to {node}:{remote}", path.display()),
+                );
+                session.upload_file(path, &remote).await.map_err(|error| {
+                    PhaseError::Retryable(format!("uploading {} failed: {error}", path.display()))
+                })?;
+                run_commands(
+                    &*session,
+                    &[format!(
+                        "echo '{}  {remote}' | {digest_tool} -c -",
+                        source.checksum()
+                    )],
+                )
+                .await?;
+            }
         }
+
+        let storage = &self.ctx.config.proxmox.storage;
+        let base = params::template_base_params(&self.ctx.config, source.checksum());
+        run_commands(
+            &*session,
+            &[
+                format!("qm create {vmid} {}", params::qm_flags(&base).join(" ")),
+                format!("qm importdisk {vmid} {remote} {storage}"),
+                format!(
+                    "qm set {vmid} --scsi0 {storage}:vm-{vmid}-disk-0 --ide2 {storage}:cloudinit"
+                ),
+                format!("qm template {vmid}"),
+                format!("rm -f {remote}"),
+            ],
+        )
+        .await
+    }
+
+    /// Whether the Proxmox API can import a disk image (`import-from`,
+    /// PVE ≥ 8.1).
+    async fn supports_import(&self) -> Result<bool, PhaseError> {
+        let version = self.ctx.proxmox.version().await.map_err(fatal)?;
+        Ok(
+            version_parts(version.version.as_deref().unwrap_or_default())
+                .is_none_or(|parts| parts >= (8, 1)),
+        )
     }
 }
 
-/// Clone one VM per resolved node, apply cloud-init, and start them.
+/// `(major, minor)` of a PVE version string; `None` when it has another
+/// shape (callers then assume the modern import path).
+fn version_parts(raw: &str) -> Option<(u64, u64)> {
+    let mut parts = raw.trim().split('.');
+    let major = leading_digits(parts.next()?)?;
+    let minor = leading_digits(parts.next()?)?;
+    Some((major, minor))
+}
+
+/// Digits at the start of a version component, ignoring any suffix
+/// (`7.4-3` → `(7, 4)`).
+fn leading_digits(text: &str) -> Option<u64> {
+    let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[async_trait]
+impl Phase for EnsureTemplatePhase {
+    fn id(&self) -> pvekube_core::events::PhaseId {
+        "ensure-template"
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(30 * 60)
+    }
+
+    async fn check(&self) -> Result<bool, PhaseError> {
+        for (node, vmid) in self.required_templates() {
+            match self.ctx.proxmox.qemu_config(&node, vmid).await {
+                Ok(config) if config.is_template() && config.tag_list().contains(&"pvekube") => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn apply(&self, events: &EventBus) -> Result<(), PhaseError> {
+        let source = self.ctx.image_source()?;
+        let import_via_api = self.supports_import().await?;
+        for (node, vmid) in self.required_templates() {
+            self.clear_existing(events, &node, vmid).await?;
+            if import_via_api {
+                self.build_via_api(events, &node, vmid, &source).await?;
+            } else {
+                events.log(
+                    self.id(),
+                    format!("Proxmox on {node} predates 8.1; importing the image over SSH"),
+                );
+                self.build_via_qm(events, &node, vmid, &source).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify(&self) -> Result<(), PhaseError> {
+        for (node, vmid) in self.required_templates() {
+            let config = self
+                .ctx
+                .proxmox
+                .qemu_config(&node, vmid)
+                .await
+                .map_err(|error| PhaseError::Retryable(error.to_string()))?;
+            if !config.is_template() {
+                return Err(PhaseError::Retryable(format!(
+                    "VM {vmid} on {node} did not become a template"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Clone one VM per resolved node, migrate it onto its target node when the
+/// template lives elsewhere, apply cloud-init, and start it.
 pub struct CreateVmsPhase {
     pub ctx: Arc<ProvisionContext>,
-    /// name → VM id already created on a previous run.
-    pub existing_vmids: Arc<Mutex<std::collections::BTreeMap<String, u32>>>,
+    /// node name → (Proxmox node, VM id) already created on a previous run.
+    pub existing_vmids: Arc<Mutex<std::collections::BTreeMap<String, (String, u32)>>>,
 }
 
 #[async_trait]
@@ -235,59 +640,47 @@ impl Phase for CreateVmsPhase {
     }
 
     async fn check(&self) -> Result<bool, PhaseError> {
-        let mut all_running = true;
         for node in self.ctx.plan.nodes() {
-            let Some(vmid) = self.vmids().lock().await.get(&node.name).copied() else {
-                all_running = false;
-                break;
+            let Some((pve_node, vmid)) = self.vmids().lock().await.get(&node.name).cloned() else {
+                return Ok(false);
             };
-            match self
-                .ctx
-                .proxmox
-                .qemu_status(&self.ctx.config.proxmox.nodes[0], vmid)
-                .await
-            {
+            match self.ctx.proxmox.qemu_status(&pve_node, vmid).await {
                 Ok(status) if status.is_running() => {}
-                _ => {
-                    all_running = false;
-                    break;
-                }
+                _ => return Ok(false),
             }
         }
-        Ok(all_running)
+        Ok(true)
     }
 
     async fn apply(&self, events: &EventBus) -> Result<(), PhaseError> {
-        let template = self.ctx.plan.template_vmid;
         for (index, node) in self.ctx.plan.nodes().enumerate() {
-            let claimed = {
-                let vmids = self.vmids().lock().await;
-                vmids.get(&node.name).copied()
-            };
-            let vmid = match claimed {
+            let claimed = { self.vmids().lock().await.get(&node.name).cloned() };
+            let (target, vmid) = match claimed {
                 Some(existing) => existing,
                 None => {
+                    let target = self.ctx.target_proxmox_node(node, index);
                     let fresh = self.ctx.proxmox.next_vmid().await.map_err(fatal)?;
-                    let mut vmids = self.vmids().lock().await;
-                    vmids.insert(node.name.clone(), fresh);
-                    fresh
+                    self.vmids()
+                        .lock()
+                        .await
+                        .insert(node.name.clone(), (target.clone(), fresh));
+                    (target, fresh)
                 }
             };
 
-            let target = self.ctx.target_proxmox_node(node, index);
+            let (template_node, template_vmid) = self.template_for(&target);
             events.log(
                 self.id(),
-                format!("cloning {template} → {vmid} ({}) on {target}", node.name),
+                format!(
+                    "cloning {template_vmid} ({template_node}) → {vmid} ({}) on {target}",
+                    node.name
+                ),
             );
-            let mut clone = params::clone_params(&self.ctx.config, node, vmid);
-            // The clone's target node is index-dependent, not config-only.
-            if let Some(entry) = clone.iter_mut().find(|(k, _)| k == "target") {
-                entry.1 = target.clone();
-            }
+            let clone = params::clone_params(&self.ctx.config, node, vmid);
             let upid = self
                 .ctx
                 .proxmox
-                .clone_qemu(&target, template, vmid, &clone)
+                .clone_qemu(&template_node, template_vmid, vmid, &clone)
                 .await
                 .map_err(fatal)?;
             self.ctx
@@ -295,6 +688,24 @@ impl Phase for CreateVmsPhase {
                 .wait_task(&upid, self.ctx.node_timeout)
                 .await
                 .map_err(fatal)?;
+
+            if template_node != target {
+                events.log(
+                    self.id(),
+                    format!("migrating {vmid} {template_node} → {target}"),
+                );
+                let upid = self
+                    .ctx
+                    .proxmox
+                    .migrate_qemu(&template_node, vmid, &target)
+                    .await
+                    .map_err(fatal)?;
+                self.ctx
+                    .proxmox
+                    .wait_task(&upid, self.ctx.node_timeout)
+                    .await
+                    .map_err(fatal)?;
+            }
 
             let cloud_init =
                 params::cloud_init_params(&self.ctx.config, node, &self.ctx.ssh_public_key);
@@ -329,19 +740,16 @@ impl Phase for CreateVmsPhase {
 
     async fn verify(&self) -> Result<(), PhaseError> {
         for node in self.ctx.plan.nodes() {
-            let vmid = self
-                .vmids()
-                .lock()
-                .await
-                .get(&node.name)
-                .copied()
-                .ok_or_else(|| {
-                    PhaseError::Retryable(format!("{} has no assigned VM id", node.name))
-                })?;
+            let Some((pve_node, vmid)) = self.vmids().lock().await.get(&node.name).cloned() else {
+                return Err(PhaseError::Retryable(format!(
+                    "{} has no assigned VM id",
+                    node.name
+                )));
+            };
             let status = self
                 .ctx
                 .proxmox
-                .qemu_status(&self.ctx.config.proxmox.nodes[0], vmid)
+                .qemu_status(&pve_node, vmid)
                 .await
                 .map_err(|error| PhaseError::Retryable(error.to_string()))?;
             if !status.is_running() {
@@ -356,8 +764,29 @@ impl Phase for CreateVmsPhase {
 }
 
 impl CreateVmsPhase {
-    fn vmids(&self) -> &Mutex<std::collections::BTreeMap<String, u32>> {
+    fn vmids(&self) -> &Mutex<std::collections::BTreeMap<String, (String, u32)>> {
         &self.existing_vmids
+    }
+
+    /// Proxmox node holding the template for `target`, plus its VMID. A
+    /// target without its own template (the `migrate` strategy) clones from
+    /// the first template and is migrated afterwards.
+    fn template_for(&self, target: &str) -> (String, u32) {
+        if let Some(entry) = self
+            .ctx
+            .plan
+            .template_vmids
+            .iter()
+            .find(|(node, _)| node == target)
+        {
+            return entry.clone();
+        }
+        self.ctx
+            .plan
+            .template_vmids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| (target.to_owned(), self.ctx.config.template.vmid))
     }
 }
 
@@ -887,17 +1316,24 @@ fn retry(error: SshError) -> PhaseError {
 #[cfg(test)]
 mod ssh_phase_tests {
     use super::*;
-    use pvekube_proxmox::Params;
+    use pvekube_proxmox::{Params, VmConfig};
     use pvekube_ssh::ExecOutput;
     use std::collections::VecDeque;
     use std::net::Ipv4Addr;
     use std::sync::Arc;
+
+    macro_rules! unused {
+        () => {
+            unreachable!("a test double was asked for an unscripted Proxmox call")
+        };
+    }
 
     /// Shared scripted session: queued exec results, fixed read_file body,
     /// recorded file writes. Unscripted execs succeed with empty output.
     #[derive(Default)]
     struct ScriptedSessionInner {
         exec_outputs: std::sync::Mutex<VecDeque<ExecOutput>>,
+        exec_commands: std::sync::Mutex<Vec<String>>,
         read_file: std::sync::Mutex<Option<Vec<u8>>>,
         written_files: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
     }
@@ -923,6 +1359,10 @@ mod ssh_phase_tests {
         fn written(&self) -> std::sync::MutexGuard<'_, Vec<(String, Vec<u8>)>> {
             self.0.written_files.std_guard()
         }
+
+        fn exec_commands(&self) -> Vec<String> {
+            self.0.exec_commands.std_guard().clone()
+        }
     }
 
     // The tests below never await while holding these locks, so plain
@@ -942,7 +1382,8 @@ mod ssh_phase_tests {
 
     #[async_trait]
     impl RemoteExec for ScriptedSession {
-        async fn exec(&self, _command: &str) -> Result<ExecOutput, SshError> {
+        async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
+            self.0.exec_commands.std_guard().push(command.to_owned());
             let popped = self.0.exec_outputs.std_guard().pop_front();
             Ok(popped.unwrap_or(ExecOutput {
                 exit_code: 0,
@@ -952,6 +1393,18 @@ mod ssh_phase_tests {
         }
 
         async fn upload(&self, _local: &std::path::Path, _remote: &str) -> Result<(), SshError> {
+            Ok(())
+        }
+
+        async fn upload_file(&self, local: &std::path::Path, remote: &str) -> Result<(), SshError> {
+            let contents = std::fs::read(local).map_err(|source| SshError::LocalRead {
+                path: local.to_owned(),
+                source,
+            })?;
+            self.0
+                .written_files
+                .std_guard()
+                .push((remote.to_owned(), contents));
             Ok(())
         }
 
@@ -1002,16 +1455,391 @@ mod ssh_phase_tests {
             let session = self.sessions.std_guard().get(&node.name).cloned();
             Ok(Box::new(session.unwrap_or_else(ScriptedSession::always_ok)))
         }
+
+        async fn connect_host(
+            &self,
+            _user: &str,
+            host: &str,
+            _port: u16,
+        ) -> Result<Box<dyn RemoteExec>, SshError> {
+            Ok(Box::new(self.session(host)))
+        }
+    }
+
+    /// Proxmox stand-in for the template and VM phases: records every call
+    /// and answers from a small in-memory inventory.
+    #[derive(Default)]
+    struct TemplateProxmoxInner {
+        calls: std::sync::Mutex<Vec<String>>,
+        version: std::sync::Mutex<String>,
+        vms: std::sync::Mutex<std::collections::BTreeMap<(String, u32), VmConfig>>,
+        next_vmid: std::sync::Mutex<u32>,
+    }
+
+    #[derive(Clone, Default)]
+    struct TemplateProxmox(Arc<TemplateProxmoxInner>);
+
+    impl TemplateProxmox {
+        fn new(version: &str) -> Self {
+            let mock = Self::default();
+            *mock.0.version.std_guard() = version.to_owned();
+            mock
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.0.calls.std_guard().clone()
+        }
+
+        fn record(&self, call: impl Into<String>) {
+            self.0.calls.std_guard().push(call.into());
+        }
+
+        fn put(&self, node: &str, vmid: u32, config: VmConfig) {
+            self.0
+                .vms
+                .std_guard()
+                .insert((node.to_owned(), vmid), config);
+        }
+
+        fn template(&self, node: &str, vmid: u32) -> VmConfig {
+            self.put(
+                node,
+                vmid,
+                VmConfig {
+                    name: Some(format!("template-{vmid}")),
+                    template: Some(1),
+                    tags: Some("pvekube,role=template".to_owned()),
+                    digest: None,
+                    raw: serde_json::Value::Null,
+                },
+            );
+            self.qemu_config_sync(node, vmid).expect("template")
+        }
+
+        fn qemu_config_sync(&self, node: &str, vmid: u32) -> Option<VmConfig> {
+            self.0
+                .vms
+                .std_guard()
+                .get(&(node.to_owned(), vmid))
+                .cloned()
+        }
+    }
+
+    impl TemplateProxmox {
+        fn missing() -> pvekube_proxmox::ProxmoxError {
+            pvekube_proxmox::ProxmoxError::Status {
+                status: 404,
+                body: "no such VM".to_owned(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ProxmoxApi for TemplateProxmox {
+        async fn version(
+            &self,
+        ) -> Result<pvekube_proxmox::PveVersion, pvekube_proxmox::ProxmoxError> {
+            self.record("version");
+            Ok(pvekube_proxmox::PveVersion {
+                version: Some(self.0.version.std_guard().clone()),
+                release: None,
+                repoid: None,
+            })
+        }
+
+        async fn next_vmid(&self) -> Result<u32, pvekube_proxmox::ProxmoxError> {
+            self.record("next_vmid");
+            let mut next = self.0.next_vmid.std_guard();
+            *next += 1;
+            Ok(100 + *next)
+        }
+
+        async fn download_url(
+            &self,
+            request: &DownloadUrlRequest<'_>,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!(
+                "download_url:{}:{}:{}:{}",
+                request.node, request.filename, request.checksum, request.checksum_algorithm
+            ));
+            Ok("UPID:download".to_owned())
+        }
+
+        async fn upload_image(
+            &self,
+            node: &str,
+            storage: &str,
+            filename: &str,
+            path: &std::path::Path,
+            content: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            let bytes = std::fs::read(path).map(|bytes| bytes.len()).unwrap_or(0);
+            self.record(format!(
+                "upload_image:{node}:{storage}:{filename}:{content}:{bytes}"
+            ));
+            Ok("UPID:upload".to_owned())
+        }
+
+        async fn create_qemu(
+            &self,
+            node: &str,
+            vmid: u32,
+            params: &Params,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            let rendered: Vec<String> = params
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .collect();
+            self.record(format!("create_qemu:{node}:{vmid}:{}", rendered.join(",")));
+            self.put(
+                node,
+                vmid,
+                VmConfig {
+                    name: None,
+                    template: None,
+                    tags: params
+                        .iter()
+                        .find(|(key, _)| key == "tags")
+                        .map(|(_, value)| value.clone()),
+                    digest: None,
+                    raw: serde_json::Value::Null,
+                },
+            );
+            Ok("UPID:create".to_owned())
+        }
+
+        async fn clone_qemu(
+            &self,
+            node: &str,
+            source_vmid: u32,
+            new_vmid: u32,
+            _params: &Params,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("clone_qemu:{node}:{source_vmid}->{new_vmid}"));
+            self.put(
+                node,
+                new_vmid,
+                VmConfig {
+                    name: None,
+                    template: None,
+                    tags: None,
+                    digest: None,
+                    raw: serde_json::Value::Null,
+                },
+            );
+            Ok("UPID:clone".to_owned())
+        }
+
+        async fn migrate_qemu(
+            &self,
+            node: &str,
+            vmid: u32,
+            target: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("migrate_qemu:{node}:{vmid}->{target}"));
+            let moved = self.0.vms.std_guard().remove(&(node.to_owned(), vmid));
+            if let Some(moved) = moved {
+                self.put(target, vmid, moved);
+            }
+            Ok("UPID:migrate".to_owned())
+        }
+
+        async fn qemu_status(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<pvekube_proxmox::VmStatus, pvekube_proxmox::ProxmoxError> {
+            match self.qemu_config_sync(node, vmid) {
+                Some(_) => Ok(pvekube_proxmox::VmStatus {
+                    status: "running".to_owned(),
+                    name: None,
+                    qmpstatus: None,
+                    uptime: None,
+                }),
+                None => Err(Self::missing()),
+            }
+        }
+
+        async fn qemu_config(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<VmConfig, pvekube_proxmox::ProxmoxError> {
+            self.qemu_config_sync(node, vmid).ok_or_else(Self::missing)
+        }
+
+        async fn set_qemu_config(
+            &self,
+            node: &str,
+            vmid: u32,
+            _params: &Params,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("set_qemu_config:{node}:{vmid}"));
+            Ok(String::new())
+        }
+
+        async fn start_qemu(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("start_qemu:{node}:{vmid}"));
+            Ok("UPID:start".to_owned())
+        }
+
+        async fn stop_qemu(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("stop_qemu:{node}:{vmid}"));
+            Ok("UPID:stop".to_owned())
+        }
+
+        async fn delete_qemu(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("delete_qemu:{node}:{vmid}"));
+            self.0.vms.std_guard().remove(&(node.to_owned(), vmid));
+            Ok("UPID:delete".to_owned())
+        }
+
+        async fn create_template(
+            &self,
+            node: &str,
+            vmid: u32,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            self.record(format!("create_template:{node}:{vmid}"));
+            if let Some(mut config) = self.qemu_config_sync(node, vmid) {
+                config.template = Some(1);
+                self.put(node, vmid, config);
+            }
+            Ok("UPID:template".to_owned())
+        }
+
+        async fn wait_task(
+            &self,
+            _upid: &str,
+            _timeout: Duration,
+        ) -> Result<pvekube_proxmox::TaskStatus, pvekube_proxmox::ProxmoxError> {
+            Ok(pvekube_proxmox::TaskStatus {
+                status: "stopped".to_owned(),
+                exitcode: Some("OK".to_owned()),
+                starttime: None,
+                endtime: None,
+            })
+        }
+
+        async fn nodes(
+            &self,
+        ) -> Result<Vec<pvekube_proxmox::NodeSummary>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn storage_content(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<pvekube_proxmox::StorageEntry>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn guest_agent_ping(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn task_status(
+            &self,
+            _: &str,
+        ) -> Result<pvekube_proxmox::TaskStatus, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn task_log(
+            &self,
+            _: &str,
+            _: u32,
+        ) -> Result<Vec<pvekube_proxmox::TaskLogLine>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn create_role(
+            &self,
+            _: &str,
+            _: &[&str],
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn role_privs(
+            &self,
+            _: &str,
+        ) -> Result<Option<Vec<String>>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn set_role_privs(
+            &self,
+            _: &str,
+            _: &[&str],
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn create_user(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn set_acl(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_acl(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn create_token(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn rotate_token(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_token(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_user(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_role(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn list_cluster_vms(
+            &self,
+        ) -> Result<Vec<pvekube_proxmox::ClusterVm>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
     }
 
     /// Proxmox stand-in: any call panics — SSH-phase tests must not touch it.
     struct UnusedProxmox;
-
-    macro_rules! unused {
-        () => {
-            unreachable!("SSH-phase test touched the Proxmox API")
-        };
-    }
 
     #[async_trait]
     impl ProxmoxApi for UnusedProxmox {
@@ -1259,6 +2087,7 @@ mod ssh_phase_tests {
                     env: "PVE_TOKEN".to_owned(),
                 },
                 tls_fingerprint: None,
+                ssh_user: None,
                 storage: "local-lvm".to_owned(),
                 bridge: "vmbr0".to_owned(),
                 nodes: vec!["pve1".to_owned()],
@@ -1271,6 +2100,7 @@ mod ssh_phase_tests {
             template: TemplateSection {
                 vmid: 9000,
                 auto_create: true,
+                strategy: pvekube_core::TemplateStrategy::default(),
                 image_file: None,
                 image_url: None,
                 image_checksum: None,
@@ -1318,15 +2148,43 @@ mod ssh_phase_tests {
     }
 
     fn ctx(plan: ClusterPlan, home: &std::path::Path) -> Arc<ProvisionContext> {
-        let config = test_config();
+        ctx_with(
+            plan,
+            home,
+            Arc::new(UnusedProxmox),
+            Arc::new(ScriptedFactory::default()),
+            None,
+        )
+    }
+
+    fn ctx_with(
+        plan: ClusterPlan,
+        home: &std::path::Path,
+        proxmox: Arc<dyn ProxmoxApi>,
+        pve_ssh: Arc<dyn SshSessionFactory>,
+        image_file: Option<std::path::PathBuf>,
+    ) -> Arc<ProvisionContext> {
+        ctx_full(test_config(), plan, home, proxmox, pve_ssh, image_file)
+    }
+
+    fn ctx_full(
+        config: pvekube_core::config::ClusterConfig,
+        plan: ClusterPlan,
+        home: &std::path::Path,
+        proxmox: Arc<dyn ProxmoxApi>,
+        pve_ssh: Arc<dyn SshSessionFactory>,
+        image_file: Option<std::path::PathBuf>,
+    ) -> Arc<ProvisionContext> {
         let paths = pvekube_core::ClusterPaths::new(home, "test").expect("paths");
         Arc::new(ProvisionContext {
             config,
             plan,
-            proxmox: Arc::new(UnusedProxmox),
+            proxmox,
+            pve_ssh,
             ssh_public_key: "ssh-ed25519 AAA test".to_owned(),
             node_timeout: Duration::from_secs(2),
             paths,
+            image_file_override: image_file,
         })
     }
 
@@ -1334,7 +2192,7 @@ mod ssh_phase_tests {
     async fn os_prep_runs_then_reports_converged() {
         let home = tempfile::tempdir().expect("tempdir");
         let plan = ClusterPlan {
-            template_vmid: 9000,
+            template_vmids: vec![("pve1".to_owned(), 9000)],
             servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
             agents: vec![resolved("k3s-agent-1", "192.168.10.21", NodeRole::Agent)],
         };
@@ -1364,7 +2222,7 @@ mod ssh_phase_tests {
     async fn install_k3s_writes_server_unit_with_cluster_init() {
         let home = tempfile::tempdir().expect("tempdir");
         let plan = ClusterPlan {
-            template_vmid: 9000,
+            template_vmids: vec![("pve1".to_owned(), 9000)],
             servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
             agents: vec![],
         };
@@ -1392,7 +2250,7 @@ mod ssh_phase_tests {
     async fn join_agents_fetches_token_and_writes_agent_unit() {
         let home = tempfile::tempdir().expect("tempdir");
         let plan = ClusterPlan {
-            template_vmid: 9000,
+            template_vmids: vec![("pve1".to_owned(), 9000)],
             servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
             agents: vec![resolved("k3s-agent-1", "192.168.10.21", NodeRole::Agent)],
         };
@@ -1439,7 +2297,7 @@ mod ssh_phase_tests {
     async fn kubeconfig_phase_rewrites_and_persists_locally() {
         let home = tempfile::tempdir().expect("tempdir");
         let plan = ClusterPlan {
-            template_vmid: 9000,
+            template_vmids: vec![("pve1".to_owned(), 9000)],
             servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
             agents: vec![],
         };
@@ -1470,5 +2328,308 @@ mod ssh_phase_tests {
             .mode();
         assert_eq!(mode & 0o077, 0);
         phase.verify().await.expect("verify");
+    }
+
+    fn single_server_plan(templates: Vec<(String, u32)>) -> ClusterPlan {
+        ClusterPlan {
+            template_vmids: templates,
+            servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
+            agents: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_template_downloads_and_imports_through_the_api() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let proxmox = TemplateProxmox::new("8.4.1");
+        let context = ctx_with(
+            single_server_plan(vec![("pve1".to_owned(), 9000)]),
+            home.path(),
+            Arc::new(proxmox.clone()),
+            Arc::new(ScriptedFactory::default()),
+            None,
+        );
+        let phase = EnsureTemplatePhase {
+            ctx: Arc::clone(&context),
+        };
+
+        assert!(!phase.check().await.expect("check before"));
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+        phase.verify().await.expect("verify");
+        assert!(phase.check().await.expect("check after"));
+
+        let calls = proxmox.calls();
+        let download = calls
+            .iter()
+            .find(|call| call.starts_with("download_url"))
+            .expect("download");
+        assert!(
+            download.contains("debian-12-generic-amd64.qcow2"),
+            "{download}"
+        );
+        assert!(download.ends_with(":sha512"), "{download}");
+        let create = calls
+            .iter()
+            .find(|call| call.starts_with("create_qemu:"))
+            .expect("create");
+        assert!(
+            create.contains("import-from=local-lvm:import/debian-12-generic-amd64.qcow2"),
+            "{create}"
+        );
+        // The digest tag is what `images list` marks as stale later.
+        assert!(create.contains("image="), "{create}");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("create_template:pve1:9000")),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_template_uploads_a_local_image() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let image_dir = tempfile::tempdir().expect("tempdir");
+        let image = image_dir.path().join("debian-12-custom.qcow2");
+        let bytes = b"not-really-a-qcow2";
+        std::fs::write(&image, bytes).expect("write image");
+
+        let proxmox = TemplateProxmox::new("8.4.1");
+        let context = ctx_with(
+            single_server_plan(vec![("pve1".to_owned(), 9000)]),
+            home.path(),
+            Arc::new(proxmox.clone()),
+            Arc::new(ScriptedFactory::default()),
+            Some(image),
+        );
+        let phase = EnsureTemplatePhase { ctx: context };
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+
+        let calls = proxmox.calls();
+        assert!(
+            calls.iter().any(|call| call
+                == &format!(
+                    "upload_image:pve1:local-lvm:debian-12-custom.qcow2:import:{}",
+                    bytes.len()
+                )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().all(|call| !call.starts_with("download_url")),
+            "{calls:?}"
+        );
+        let create = calls
+            .iter()
+            .find(|call| call.starts_with("create_qemu:"))
+            .expect("create");
+        assert!(
+            create.contains("import-from=local-lvm:import/debian-12-custom.qcow2"),
+            "{create}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_template_pre_8_1_imports_over_ssh() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let proxmox = TemplateProxmox::new("7.4-3");
+        let factory = ScriptedFactory::default();
+        let context = ctx_with(
+            single_server_plan(vec![("pve1".to_owned(), 9000)]),
+            home.path(),
+            Arc::new(proxmox.clone()),
+            Arc::new(factory.clone()),
+            None,
+        );
+        let phase = EnsureTemplatePhase { ctx: context };
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+
+        let commands = factory.session("pve1").exec_commands();
+        let joined = commands.join("\n");
+        assert!(
+            joined.contains("curl -fsSL --retry 5 -o /tmp/debian-12-generic-amd64.qcow2"),
+            "{joined}"
+        );
+        assert!(joined.contains("sha512sum -c -"), "{joined}");
+        assert!(joined.contains("qm create 9000 --name"), "{joined}");
+        assert!(
+            joined.contains("qm importdisk 9000 /tmp/debian-12-generic-amd64.qcow2 local-lvm"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains(
+                "qm set 9000 --scsi0 local-lvm:vm-9000-disk-0 --ide2 local-lvm:cloudinit"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("qm template 9000"), "{joined}");
+        assert!(
+            proxmox
+                .calls()
+                .iter()
+                .all(|call| !call.starts_with("create_qemu")),
+            "{:?}",
+            proxmox.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_template_per_node_builds_one_template_per_node() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config();
+        config.proxmox.nodes = vec!["pve1".to_owned(), "pve2".to_owned()];
+        config.template.strategy = pvekube_core::TemplateStrategy::PerNode;
+
+        let proxmox = TemplateProxmox::new("8.4.1");
+        let context = ctx_full(
+            config,
+            single_server_plan(vec![("pve1".to_owned(), 9000), ("pve2".to_owned(), 9001)]),
+            home.path(),
+            Arc::new(proxmox.clone()),
+            Arc::new(ScriptedFactory::default()),
+            None,
+        );
+        let phase = EnsureTemplatePhase { ctx: context };
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+        phase.verify().await.expect("verify");
+
+        let calls = proxmox.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("create_qemu:pve1:9000")),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("create_qemu:pve2:9001")),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_vms_migrates_a_clone_onto_the_target_node() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let mut config = test_config();
+        config.proxmox.nodes = vec!["pve1".to_owned(), "pve2".to_owned()];
+
+        let mut server = resolved("k3s-server-1", "192.168.10.11", NodeRole::Server);
+        server.proxmox_node = Some("pve2".to_owned());
+        let plan = ClusterPlan {
+            template_vmids: vec![("pve1".to_owned(), 9000)],
+            servers: vec![server],
+            agents: vec![],
+        };
+
+        let proxmox = TemplateProxmox::new("8.4.1");
+        proxmox.template("pve1", 9000);
+        let context = ctx_full(
+            config,
+            plan,
+            home.path(),
+            Arc::new(proxmox.clone()),
+            Arc::new(ScriptedFactory::default()),
+            None,
+        );
+        let vmids = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let phase = CreateVmsPhase {
+            ctx: Arc::clone(&context),
+            existing_vmids: Arc::clone(&vmids),
+        };
+
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+        phase.verify().await.expect("verify");
+
+        let calls = proxmox.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("clone_qemu:pve1:9000->")),
+            "{calls:?}"
+        );
+        let migrate = calls
+            .iter()
+            .find(|call| call.starts_with("migrate_qemu"))
+            .expect("migrate");
+        assert!(migrate.ends_with("->pve2"), "{migrate}");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.starts_with("start_qemu:pve2:")),
+            "{calls:?}"
+        );
+        let claimed = vmids.lock().await.clone();
+        assert_eq!(
+            claimed.get("k3s-server-1").map(|(node, _)| node.as_str()),
+            Some("pve2")
+        );
+    }
+
+    #[test]
+    fn image_source_precedence_and_errors() {
+        let image_dir = tempfile::tempdir().expect("tempdir");
+        let local = image_dir.path().join("custom.qcow2");
+        std::fs::write(&local, b"qcow2").expect("write");
+        let remote = image_dir.path().join("remote.qcow2");
+        std::fs::write(&remote, b"qcow2").expect("write");
+
+        // Catalog by default.
+        let source = resolve_image_source(&test_config(), None).expect("catalog");
+        assert!(matches!(source, ImageSource::Catalog(_)));
+        assert!(source.url().is_some());
+        assert_eq!(source.filename(), "debian-12-generic-amd64.qcow2");
+
+        // A run override beats the configured file, which beats the catalog.
+        let mut config = test_config();
+        config.template.image_file = Some(remote.clone());
+        config.template.image_checksum = Some("a".repeat(64));
+        let source = resolve_image_source(&config, Some(&local)).expect("override");
+        assert_eq!(source.local_path(), Some(local.as_path()));
+        // No configured digest: the local file is hashed (sha256 by length).
+        assert_eq!(source.checksum().len(), 64);
+        assert_eq!(source.algorithm(), ChecksumAlgorithm::Sha256);
+
+        let source = resolve_image_source(&config, None).expect("configured file");
+        assert_eq!(source.local_path(), Some(remote.as_path()));
+        assert_eq!(source.checksum(), "a".repeat(64));
+
+        // A pinned URL is used as-is.
+        let mut config = test_config();
+        config.template.image_url = Some("https://example.test/debian.qcow2".to_owned());
+        config.template.image_checksum = Some("b".repeat(128));
+        let source = resolve_image_source(&config, None).expect("url");
+        assert_eq!(source.url(), Some("https://example.test/debian.qcow2"));
+        assert_eq!(source.algorithm(), ChecksumAlgorithm::Sha512);
+
+        // File and URL together: the config is ambiguous.
+        config.template.image_file = Some(remote);
+        assert!(resolve_image_source(&config, None).is_err());
+
+        // URL without a digest, unknown digest length, and a missing file.
+        let mut config = test_config();
+        config.template.image_url = Some("https://example.test/debian.qcow2".to_owned());
+        assert!(resolve_image_source(&config, None).is_err());
+        config.template.image_checksum = Some("abcd".to_owned());
+        assert!(resolve_image_source(&config, None).is_err());
+        let mut config = test_config();
+        config.template.image_file = Some(image_dir.path().join("absent.qcow2"));
+        assert!(resolve_image_source(&config, None).is_err());
+
+        assert!(checksum_algorithm(&"a".repeat(64)).is_ok());
+        assert!(checksum_algorithm(&"a".repeat(128)).is_ok());
+        assert!(checksum_algorithm("abc").is_err());
+    }
+
+    #[test]
+    fn version_parts_gate_the_import_path() {
+        assert_eq!(version_parts("8.4.1"), Some((8, 4)));
+        assert_eq!(version_parts("7.4-3"), Some((7, 4)));
+        assert_eq!(version_parts(" 9.0"), Some((9, 0)));
+        assert_eq!(version_parts("pve-manager"), None);
     }
 }

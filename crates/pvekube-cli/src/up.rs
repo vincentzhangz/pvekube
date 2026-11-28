@@ -22,7 +22,12 @@ use pvekube_k3s::phases::{
 use pvekube_proxmox::ProxmoxClient;
 
 /// Run the provisioning pipeline for the config at `config_path`.
-pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: bool) -> Result<()> {
+pub async fn run_up(
+    config_path: &Path,
+    state_dir: Option<&Path>,
+    json_output: bool,
+    image_file: Option<std::path::PathBuf>,
+) -> Result<()> {
     let config = pvekube_core::from_path(config_path)
         .with_context(|| format!("failed to load {}", config_path.display()))?;
     let report = pvekube_core::validate(&config);
@@ -52,6 +57,17 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
 
     let factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
         user: config.ssh.user.clone(),
+        auth: ssh_auth.clone(),
+        known_hosts: known_hosts.clone(),
+        connect_timeout: Duration::from_secs(15),
+    });
+    // The pre-8.1 import path talks to the Proxmox nodes themselves.
+    let pve_factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
+        user: config
+            .proxmox
+            .ssh_user
+            .clone()
+            .unwrap_or_else(|| "root".to_owned()),
         auth: ssh_auth,
         known_hosts,
         connect_timeout: Duration::from_secs(15),
@@ -61,9 +77,11 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
         config: config.clone(),
         plan,
         proxmox: Arc::new(proxmox),
+        pve_ssh: pve_factory,
         ssh_public_key: ssh_public_key(&config)?,
         node_timeout: Duration::from_secs(15 * 60),
         paths: paths.clone(),
+        image_file_override: image_file,
     });
 
     // Shared VMID map: filled by CreateVmsPhase, persisted to state after.
@@ -99,6 +117,126 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
         }),
     ];
 
+    match run_phases(phases, json_output).await {
+        Ok(()) => {
+            persist_state(&mut state, &context, &vmids).await;
+            pvekube_core::save_cluster_state(&paths.state, &state)?;
+            println!("\ncluster '{}' is up", context.config.cluster.name);
+            println!("  kubeconfig: {}", paths.kubeconfig.display());
+            if let Some(server) = context.plan.servers.first() {
+                println!("  API endpoint: https://{}", server.ip.addr());
+            }
+            println!(
+                "  export KUBECONFIG={} kubectl get nodes",
+                paths.kubeconfig.display()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            persist_state(&mut state, &context, &vmids).await;
+            pvekube_core::save_cluster_state(&paths.state, &state)?;
+            Err(anyhow::anyhow!(
+                "{error}\nfix the issue and re-run `pvekube up` to resume"
+            ))
+        }
+    }
+}
+
+/// Record the golden templates this run is responsible for in
+/// `state.templates`.
+pub(crate) fn record_templates(
+    state: &mut pvekube_core::ClusterState,
+    context: &Arc<ProvisionContext>,
+) {
+    let Ok(source) = context.image_source() else {
+        return;
+    };
+    let checksum = source.checksum().to_owned();
+    let now = pvekube_core::rfc3339_now();
+    for (node, vmid) in &context.plan.template_vmids {
+        state.templates.insert(
+            node.clone(),
+            pvekube_core::TemplateRecord {
+                vmid: *vmid,
+                image_checksum: checksum.clone(),
+                created_at: now.clone(),
+            },
+        );
+    }
+}
+
+/// Everything a template-only run needs (`images pull`, `images rebuild`):
+/// the shared context plus the state it must write back.
+pub(crate) struct TemplateRun {
+    pub context: Arc<ProvisionContext>,
+    pub paths: ClusterPaths,
+    pub state: pvekube_core::ClusterState,
+    /// Held for the run's duration.
+    _run_lock: pvekube_core::RunLock,
+}
+
+/// Wire up a template-only run: validate, lock, plan, and build the clients.
+pub(crate) fn build_template_context(
+    config_path: &Path,
+    state_dir: Option<&Path>,
+    image_file: Option<std::path::PathBuf>,
+) -> Result<TemplateRun> {
+    let config = pvekube_core::from_path(config_path)
+        .with_context(|| format!("failed to load {}", config_path.display()))?;
+    let report = pvekube_core::validate(&config);
+    if !report.is_ok() {
+        bail!(
+            "config has {} validation error(s); run `pvekube validate` first",
+            report.error_count()
+        );
+    }
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = ClusterPaths::new(&home, &config.cluster.name)?;
+    paths.ensure_layout()?;
+    let run_lock = paths.acquire_run_lock()?;
+
+    let state = pvekube_core::load_cluster_state(&paths.state)?;
+    let plan = pvekube_core::build_plan(&config, &state.agent_assignments())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let proxmox = build_proxmox_client(&config)?;
+    let ssh_auth = build_ssh_auth(&config)?;
+    let known_hosts = pvekube_ssh::KnownHosts::at(home.join("known_hosts"));
+    let pve_factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
+        user: config
+            .proxmox
+            .ssh_user
+            .clone()
+            .unwrap_or_else(|| "root".to_owned()),
+        auth: ssh_auth,
+        known_hosts,
+        connect_timeout: Duration::from_secs(15),
+    });
+    let context = Arc::new(ProvisionContext {
+        ssh_public_key: ssh_public_key(&config)?,
+        config,
+        plan,
+        proxmox: Arc::new(proxmox),
+        pve_ssh: pve_factory,
+        node_timeout: Duration::from_secs(15 * 60),
+        paths: paths.clone(),
+        image_file_override: image_file,
+    });
+    Ok(TemplateRun {
+        context,
+        paths,
+        state,
+        _run_lock: run_lock,
+    })
+}
+
+/// Run a phase list with the shared renderer and Ctrl-C handling; the tail
+/// `up`, `images pull`, and `images rebuild` all use.
+pub(crate) async fn run_phases(
+    phases: Vec<Arc<dyn pvekube_core::Phase>>,
+    json_output: bool,
+) -> Result<()> {
     let events = EventBus::default();
     let interactive = std::io::stdout().is_terminal() && !json_output;
     let renderer = if interactive {
@@ -127,30 +265,7 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
     let result = runner.run(&events, &cancel).await;
     signal_task.abort();
     let _ = renderer.await;
-
-    match result {
-        Ok(()) => {
-            persist_state(&mut state, &context, &vmids).await;
-            pvekube_core::save_cluster_state(&paths.state, &state)?;
-            println!("\ncluster '{}' is up", context.config.cluster.name);
-            println!("  kubeconfig: {}", paths.kubeconfig.display());
-            if let Some(server) = context.plan.servers.first() {
-                println!("  API endpoint: https://{}", server.ip.addr());
-            }
-            println!(
-                "  export KUBECONFIG={} kubectl get nodes",
-                paths.kubeconfig.display()
-            );
-            Ok(())
-        }
-        Err(error) => {
-            persist_state(&mut state, &context, &vmids).await;
-            pvekube_core::save_cluster_state(&paths.state, &state)?;
-            Err(anyhow::anyhow!(
-                "{error}\nfix the issue and re-run `pvekube up` to resume"
-            ))
-        }
-    }
+    result.map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// Read-only client construction for the operator machine's API handle.
@@ -248,24 +363,26 @@ fn expand_home(path: &Path) -> Result<std::path::PathBuf> {
 async fn persist_state(
     state: &mut pvekube_core::ClusterState,
     context: &Arc<ProvisionContext>,
-    vmids: &tokio::sync::Mutex<BTreeMap<String, u32>>,
+    vmids: &tokio::sync::Mutex<BTreeMap<String, (String, u32)>>,
 ) {
     let now = pvekube_core::rfc3339_now();
-    if let Some(image) = context
-        .catalog_image()
-        .ok()
-        .map(|image| image.checksum.to_owned())
-    {
-        state.template = Some(pvekube_core::TemplateRecord {
-            vmid: context.plan.template_vmid,
-            image_checksum: image,
-            created_at: now.clone(),
-        });
+    if let Ok(source) = context.image_source() {
+        let checksum = source.checksum().to_owned();
+        for (node, vmid) in &context.plan.template_vmids {
+            state.templates.insert(
+                node.clone(),
+                pvekube_core::TemplateRecord {
+                    vmid: *vmid,
+                    image_checksum: checksum.clone(),
+                    created_at: now.clone(),
+                },
+            );
+        }
     }
     {
         let vmids = vmids.lock().await;
         for node in context.plan.nodes() {
-            let Some(vmid) = vmids.get(&node.name).copied() else {
+            let Some((pve_node, vmid)) = vmids.get(&node.name).cloned() else {
                 continue;
             };
             let std::net::IpAddr::V4(ip) = node.ip.addr() else {
@@ -276,7 +393,7 @@ async fn persist_state(
                 pvekube_core::NodeRecord {
                     vmid,
                     ip,
-                    proxmox_node: context.target_proxmox_node(node, 0),
+                    proxmox_node: pve_node,
                 },
             );
         }

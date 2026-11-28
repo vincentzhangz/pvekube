@@ -38,9 +38,20 @@ pub async fn refetch(
         config: config.clone(),
         plan,
         proxmox: Arc::new(unused_proxmox()),
+        pve_ssh: Arc::new(RusshSessionFactory {
+            user: config
+                .proxmox
+                .ssh_user
+                .clone()
+                .unwrap_or_else(|| "root".to_owned()),
+            auth: auth.clone(),
+            known_hosts: pvekube_ssh::KnownHosts::at(known_hosts),
+            connect_timeout: std::time::Duration::from_secs(15),
+        }),
         ssh_public_key: String::new(),
         node_timeout: std::time::Duration::from_secs(15 * 60),
         paths: paths.clone(),
+        image_file_override: None,
     });
     let factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
         user: config.ssh.user.clone(),

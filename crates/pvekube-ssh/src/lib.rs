@@ -30,6 +30,9 @@ pub trait RemoteExec: Send + Sync {
     /// Copy a local file to the node.
     async fn upload(&self, local_path: &Path, remote_path: &str) -> Result<(), SshError>;
 
+    /// Stream a potentially large local file to the node over SFTP (the exec-channel path buffers the whole file in memory).
+    async fn upload_file(&self, local: &std::path::Path, remote: &str) -> Result<(), SshError>;
+
     /// Read a remote file's bytes.
     async fn read_file(&self, remote_path: &str) -> Result<Vec<u8>, SshError>;
 

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use secrecy::SecretString;
+use serde_json::json;
 
 use pvekube_core::config::{ClusterConfig, SecretRef};
 use pvekube_core::plan::{ClusterPlan, NodeRole};
@@ -70,14 +71,13 @@ pub async fn down(
         targets.push((record.proxmox_node.clone(), record.vmid));
     }
     if include_template {
-        targets.push((
-            config.proxmox.nodes[0].clone(),
-            state
-                .template
-                .as_ref()
-                .map(|template| template.vmid)
-                .unwrap_or(config.template.vmid),
-        ));
+        if state.templates.is_empty() {
+            targets.push((config.proxmox.nodes[0].clone(), config.template.vmid));
+        } else {
+            for (node, record) in &state.templates {
+                targets.push((node.clone(), record.vmid));
+            }
+        }
     }
     if targets.is_empty() {
         println!(
@@ -327,7 +327,7 @@ pub fn status_summary(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "cluster": &config.cluster.name,
-                "template": &state.template,
+                "templates": &state.templates,
                 "nodes": &state.nodes,
                 "convergedPhases": state.phases.keys().collect::<Vec<_>>(),
                 "apiEndpoint": &state.api_endpoint,
@@ -336,14 +336,18 @@ pub fn status_summary(
         );
     } else {
         println!("cluster: {}", config.cluster.name);
-        println!(
-            "template: {}",
-            state
-                .template
-                .as_ref()
-                .map(|t| t.vmid.to_string())
-                .unwrap_or_else(|| "not built".to_owned())
-        );
+        if state.templates.is_empty() {
+            println!("template: not built");
+        } else {
+            for (node, record) in &state.templates {
+                println!(
+                    "template: vmid {} on {node} (built from {}, {})",
+                    record.vmid,
+                    &record.image_checksum[..12.min(record.image_checksum.len())],
+                    record.created_at
+                );
+            }
+        }
         println!("nodes:");
         for (name, record) in &state.nodes {
             println!(
@@ -485,8 +489,8 @@ fn shellexpand(path: &Path) -> std::path::PathBuf {
     path.to_owned()
 }
 
-/// `pvekube images list`: the embedded OS catalog.
-pub fn images_list(json_output: bool) {
+/// `pvekube images list` without a config: the embedded OS catalog.
+pub fn images_catalog(json_output: bool) {
     if json_output {
         let entries: Vec<serde_json::Value> = pvekube_core::catalog::OS_CATALOG
             .iter()
@@ -535,6 +539,206 @@ pub fn images_list(json_output: bool) {
     }
 }
 
+/// `pvekube images list [--config]`: the catalog plus, with a config, the
+/// golden templates recorded for the cluster and their drift state.
+pub async fn images_list(
+    json_output: bool,
+    config_path: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(config_path) = config_path else {
+        images_catalog(json_output);
+        return Ok(());
+    };
+    let config = pvekube_core::from_path(config_path)
+        .with_context(|| format!("failed to load {}", config_path.display()))?;
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = ClusterPaths::new(&home, &config.cluster.name)?;
+    let state = pvekube_core::load_cluster_state(&paths.state)?;
+    let current = pvekube_k3s::phases::resolve_image_source(&config, None)
+        .ok()
+        .map(|source| source.checksum12().to_owned());
+
+    // Drift needs one live read per template; an unreachable Proxmox must
+    // not fail the listing.
+    let client = build_proxmox_client(&config).ok();
+    let mut rows = Vec::new();
+    for (node, record) in &state.templates {
+        let built_from = pvekube_k3s::params::checksum12(&record.image_checksum).to_owned();
+        let (tag, stale) = match &client {
+            Some(client) => match client.qemu_config(node, record.vmid).await {
+                Ok(vm) => {
+                    let tag = vm
+                        .tag_list()
+                        .into_iter()
+                        .find_map(|tag| tag.strip_prefix("image=").map(str::to_owned));
+                    let stale = match (&tag, &current) {
+                        (Some(tag), Some(current)) => tag != current,
+                        _ => false,
+                    };
+                    (tag, Some(stale))
+                }
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        rows.push(json!({
+            "node": node,
+            "vmid": record.vmid,
+            "builtFrom": built_from,
+            "createdAt": record.created_at,
+            "tag": tag,
+            "stale": stale,
+        }));
+    }
+
+    if json_output {
+        let catalog: Vec<serde_json::Value> = pvekube_core::catalog::OS_CATALOG
+            .iter()
+            .map(|image| {
+                json!({
+                    "distro": image.distro.as_str(),
+                    "version": image.version,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "cluster": &config.cluster.name,
+                "images": catalog,
+                "templates": rows,
+            }))
+            .expect("image listing is JSON-serializable")
+        );
+        return Ok(());
+    }
+
+    images_catalog(false);
+    if rows.is_empty() {
+        println!(
+            "\ntemplates: none recorded for cluster '{}'",
+            config.cluster.name
+        );
+        return Ok(());
+    }
+    println!("\ntemplates (cluster {}):", config.cluster.name);
+    for row in &rows {
+        let node = row["node"].as_str().unwrap_or("-");
+        let vmid = row["vmid"].as_u64().unwrap_or_default();
+        let built_from = row["builtFrom"].as_str().unwrap_or("-");
+        let created_at = row["createdAt"].as_str().unwrap_or("-");
+        let note = match row["stale"].as_bool() {
+            Some(true) => format!(
+                "stale (tag image={}, now {})",
+                row["tag"].as_str().unwrap_or("-"),
+                current.as_deref().unwrap_or("-")
+            ),
+            Some(false) => "current".to_owned(),
+            None => "unavailable".to_owned(),
+        };
+        println!("  {node:<12} vmid {vmid:<6} built from {built_from} ({created_at})  {note}");
+    }
+    Ok(())
+}
+
+/// `pvekube images pull`: build the golden templates (and nothing else).
+pub async fn images_pull(
+    config_path: &Path,
+    state_dir: Option<&Path>,
+    image_file: Option<std::path::PathBuf>,
+) -> Result<()> {
+    let mut run = crate::up::build_template_context(config_path, state_dir, image_file)?;
+    let context = Arc::clone(&run.context);
+    crate::up::run_phases(
+        vec![Arc::new(pvekube_k3s::phases::EnsureTemplatePhase {
+            ctx: context,
+        })],
+        false,
+    )
+    .await?;
+    crate::up::record_templates(&mut run.state, &run.context);
+    pvekube_core::save_cluster_state(&run.paths.state, &run.state)?;
+    println!("templates are up to date");
+    Ok(())
+}
+
+/// `pvekube images rebuild --yes`: destroy every recorded golden template and
+/// build it again from the current image source.
+pub async fn images_rebuild(
+    config_path: &Path,
+    state_dir: Option<&Path>,
+    image_file: Option<std::path::PathBuf>,
+    yes: bool,
+) -> Result<()> {
+    let mut run = crate::up::build_template_context(config_path, state_dir, image_file)?;
+    let recorded: Vec<(String, pvekube_core::TemplateRecord)> = run
+        .state
+        .templates
+        .iter()
+        .map(|(node, record)| (node.clone(), record.clone()))
+        .collect();
+    if recorded.is_empty() {
+        println!(
+            "no golden template recorded for cluster '{}'; nothing to rebuild",
+            run.context.config.cluster.name
+        );
+        return Ok(());
+    }
+    if !yes {
+        println!("this will DESTROY and rebuild:");
+        for (node, record) in &recorded {
+            println!("  {node}: vmid {}", record.vmid);
+        }
+        bail!("pass --yes to confirm");
+    }
+
+    for (node, record) in &recorded {
+        println!("==> removing template {} on {node}", record.vmid);
+        if run
+            .context
+            .proxmox
+            .qemu_config(node, record.vmid)
+            .await
+            .is_ok()
+        {
+            if let Ok(upid) = run.context.proxmox.stop_qemu(node, record.vmid).await {
+                let _ = run
+                    .context
+                    .proxmox
+                    .wait_task(&upid, run.context.node_timeout)
+                    .await;
+            }
+            let upid = run
+                .context
+                .proxmox
+                .delete_qemu(node, record.vmid)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            run.context
+                .proxmox
+                .wait_task(&upid, run.context.node_timeout)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        run.state.templates.remove(node);
+    }
+
+    let context = Arc::clone(&run.context);
+    crate::up::run_phases(
+        vec![Arc::new(pvekube_k3s::phases::EnsureTemplatePhase {
+            ctx: context,
+        })],
+        false,
+    )
+    .await?;
+    crate::up::record_templates(&mut run.state, &run.context);
+    pvekube_core::save_cluster_state(&run.paths.state, &run.state)?;
+    println!("templates rebuilt");
+    Ok(())
+}
 /// `pvekube ssh <node>`: launch the system ssh with the cluster key.
 pub fn ssh_to_node(config: &ClusterConfig, node_name: &str) -> Result<()> {
     let plan = pvekube_core::build_plan(config, &Default::default())

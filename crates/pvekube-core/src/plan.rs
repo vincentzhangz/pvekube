@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 
 use ipnet::IpNet;
 
-use crate::config::{AgentOverride, ClusterConfig, NodeDefaults, ServerNode};
+use crate::config::{AgentOverride, ClusterConfig, NodeDefaults, ServerNode, TemplateStrategy};
 use crate::validate::{ip_in_range, parse_ip_range, v4_net};
 
 #[derive(Debug, thiserror::Error)]
@@ -53,7 +53,10 @@ pub struct ResolvedNode {
 /// The complete provision set derived from config + prior state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterPlan {
-    pub template_vmid: u32,
+    /// `(proxmox node, golden template vmid)` pairs: one entry for
+    /// [`TemplateStrategy::Migrate`], one per Proxmox node for
+    /// [`TemplateStrategy::PerNode`].
+    pub template_vmids: Vec<(String, u32)>,
     pub servers: Vec<ResolvedNode>,
     pub agents: Vec<ResolvedNode>,
 }
@@ -61,6 +64,14 @@ pub struct ClusterPlan {
 impl ClusterPlan {
     pub fn nodes(&self) -> impl Iterator<Item = &ResolvedNode> {
         self.servers.iter().chain(self.agents.iter())
+    }
+
+    /// The golden template vmid for a Proxmox node, if the plan builds one.
+    pub fn template_for(&self, proxmox_node: &str) -> Option<u32> {
+        self.template_vmids
+            .iter()
+            .find(|(node, _)| node == proxmox_node)
+            .map(|(_, vmid)| *vmid)
     }
 }
 
@@ -85,10 +96,41 @@ pub fn build_plan(
     agents.extend(generated);
 
     Ok(ClusterPlan {
-        template_vmid: config.template.vmid,
+        template_vmids: golden_templates(config)?,
         servers,
         agents,
     })
+}
+
+/// Golden template `(proxmox node, vmid)` pairs for the configured strategy.
+fn golden_templates(config: &ClusterConfig) -> Result<Vec<(String, u32)>, PlanError> {
+    match config.template.strategy {
+        TemplateStrategy::Migrate => Ok(vec![(
+            config.proxmox.nodes[0].clone(),
+            config.template.vmid,
+        )]),
+        TemplateStrategy::PerNode => config
+            .proxmox
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let offset = u32::try_from(index).map_err(|_| {
+                    PlanError::Invalid(format!(
+                        "too many Proxmox nodes to assign template vmids: index {index}"
+                    ))
+                })?;
+                let vmid = config.template.vmid.checked_add(offset).ok_or_else(|| {
+                    PlanError::Invalid(format!(
+                        "template vmid {} overflows with {} Proxmox nodes",
+                        config.template.vmid,
+                        config.proxmox.nodes.len()
+                    ))
+                })?;
+                Ok((node.clone(), vmid))
+            })
+            .collect(),
+    }
 }
 
 fn resolve_server(node: &ServerNode, defaults: &NodeDefaults) -> Result<ResolvedNode, PlanError> {
@@ -298,7 +340,7 @@ mod tests {
     use crate::config::{
         AgentsSection, Arch, ClusterSection, Distro, IstioSection, K3sSection, MetalLbSection,
         NetworkMode, NetworkSection, OsSection, ProxmoxSection, SecretRef, ServersSection,
-        SshSection, TemplateSection,
+        SshSection, TemplateSection, TemplateStrategy,
     };
     use std::net::Ipv4Addr;
 
@@ -319,6 +361,7 @@ mod tests {
                     env: "PVE_TOKEN".to_owned(),
                 },
                 tls_fingerprint: None,
+                ssh_user: None,
                 storage: "local-lvm".to_owned(),
                 bridge: "vmbr0".to_owned(),
                 nodes: vec!["pve1".to_owned()],
@@ -331,6 +374,7 @@ mod tests {
             template: TemplateSection {
                 vmid: 9000,
                 auto_create: true,
+                strategy: TemplateStrategy::default(),
                 image_file: None,
                 image_url: None,
                 image_checksum: None,
@@ -526,6 +570,29 @@ mod tests {
             names,
             ["k3s-server-1", "k3s-agent-1", "k3s-agent-2", "k3s-agent-3"]
         );
-        assert_eq!(plan.template_vmid, 9000);
+        assert_eq!(
+            plan.template_vmids,
+            vec![("pve1".to_owned(), 9000)],
+            "migrate strategy builds one template on the first node"
+        );
+        assert_eq!(plan.template_for("pve1"), Some(9000));
+        assert_eq!(plan.template_for("pve2"), None);
+    }
+
+    #[test]
+    fn per_node_strategy_assigns_one_template_per_proxmox_node() {
+        let mut config = config();
+        config.proxmox.nodes = vec!["pve1".to_owned(), "pve2".to_owned(), "pve3".to_owned()];
+        config.template.strategy = TemplateStrategy::PerNode;
+        let plan = build_plan(&config, &BTreeMap::new()).expect("plan");
+        assert_eq!(
+            plan.template_vmids,
+            vec![
+                ("pve1".to_owned(), 9000),
+                ("pve2".to_owned(), 9001),
+                ("pve3".to_owned(), 9002),
+            ]
+        );
+        assert_eq!(plan.template_for("pve3"), Some(9002));
     }
 }

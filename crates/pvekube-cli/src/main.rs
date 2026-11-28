@@ -84,6 +84,40 @@ enum SelfCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ImagesCommand {
+    /// List the OS catalog and the built templates for a cluster
+    List {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Build the golden templates (and nothing else)
+    Pull {
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+        /// Build from this image file instead of the configured source
+        #[arg(long)]
+        image_file: Option<PathBuf>,
+    },
+    /// Destroy and rebuild every recorded golden template
+    Rebuild {
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+        /// Build from this image file instead of the configured source
+        #[arg(long)]
+        image_file: Option<PathBuf>,
+        /// Proceed without a confirmation listing
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AddonsCommand {
     /// Show known addons and their enabled state
     List,
@@ -228,11 +262,10 @@ enum Command {
         #[arg(long, short)]
         config: Option<PathBuf>,
     },
-    /// List the embedded OS catalog
+    /// List the embedded OS catalog and the cluster's golden templates
     Images {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
+        #[command(subcommand)]
+        command: Option<ImagesCommand>,
     },
     /// Open an SSH session to a node
     Ssh {
@@ -332,6 +365,10 @@ enum Command {
         /// Preview everything that would happen without touching Proxmox
         #[arg(long)]
         dry_run: bool,
+        /// Build the golden template from this image file (air-gapped run;
+        /// never written to the config)
+        #[arg(long)]
+        image_file: Option<PathBuf>,
     },
     /// Print the CLI version and pinned component versions
     Version {
@@ -404,8 +441,10 @@ fn command_emits_json(command: &Command) -> bool {
         | Command::Validate { json, .. }
         | Command::Plan { json, .. }
         | Command::Up { json, .. }
-        | Command::Status { json, .. }
-        | Command::Images { json } => *json,
+        | Command::Status { json, .. } => *json,
+        Command::Images { command } => {
+            matches!(command, Some(ImagesCommand::List { json: true, .. }))
+        }
         Command::Addons { command } => matches!(command, AddonsCommand::Status { json: true, .. }),
         _ => false,
     }
@@ -560,8 +599,43 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             runtime_block_on(day2::doctor(cluster.as_ref(), &home))?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Images { json } => {
-            day2::images_list(json);
+        Command::Images { command } => {
+            let config = match &command {
+                Some(ImagesCommand::List { config, .. }) => config.clone(),
+                Some(ImagesCommand::Pull { config, .. })
+                | Some(ImagesCommand::Rebuild { config, .. }) => config.clone(),
+                None => None,
+            }
+            .or(cli.config.clone());
+            match command {
+                None | Some(ImagesCommand::List { .. }) => {
+                    let json = matches!(&command, Some(ImagesCommand::List { json: true, .. }));
+                    runtime_block_on(day2::images_list(
+                        json,
+                        config.as_deref(),
+                        cli.state_dir.as_deref(),
+                    ))?;
+                }
+                Some(ImagesCommand::Pull { image_file, .. }) => {
+                    let path = config.as_deref().context("--config is required")?;
+                    runtime_block_on(day2::images_pull(
+                        path,
+                        cli.state_dir.as_deref(),
+                        image_file,
+                    ))?;
+                }
+                Some(ImagesCommand::Rebuild {
+                    image_file, yes, ..
+                }) => {
+                    let path = config.as_deref().context("--config is required")?;
+                    runtime_block_on(day2::images_rebuild(
+                        path,
+                        cli.state_dir.as_deref(),
+                        image_file,
+                        yes,
+                    ))?;
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Ssh { node, config } => {
@@ -752,6 +826,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             config,
             json,
             dry_run,
+            image_file,
         } => {
             let path = config.or(cli.config).context("--config is required")?;
             if dry_run {
@@ -760,7 +835,12 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
-            runtime.block_on(up::run_up(&path, cli.state_dir.as_deref(), json))?;
+            runtime.block_on(up::run_up(
+                &path,
+                cli.state_dir.as_deref(),
+                json,
+                image_file,
+            ))?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -867,14 +947,21 @@ fn plan(
         println!(
             "{}",
             json!({
-                "templateVmid": plan.template_vmid,
+                "templateVmid": plan.template_vmids.first().map(|(_, vmid)| *vmid),
+                "templateVmids": plan
+                    .template_vmids
+                    .iter()
+                    .map(|(node, vmid)| json!({"proxmoxNode": node, "vmid": vmid}))
+                    .collect::<Vec<_>>(),
                 "servers": plan.servers.len(),
                 "agents": plan.agents.len(),
                 "nodes": nodes,
             })
         );
     } else {
-        println!("template VMID: {}", plan.template_vmid);
+        for (node, vmid) in &plan.template_vmids {
+            println!("template VMID: {vmid} on {node}");
+        }
         let (name, role, ip, cpu, mem, disk, pve_node) =
             ("NAME", "ROLE", "IP", "CPU", "MEM", "DISK", "PVE NODE");
         println!("{name:<14} {role:<8} {ip:<20} {cpu:>4} {mem:>6} {disk:>6} {pve_node}");

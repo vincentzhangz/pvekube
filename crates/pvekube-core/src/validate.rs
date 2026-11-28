@@ -484,19 +484,42 @@ impl<'a> Validator<'a> {
         let template = self.config.template.clone();
         self.check_vmid("template.vmid", template.vmid, "template");
 
+        if let Some(path) = &template.image_file
+            && !path.exists()
+        {
+            self.error(
+                "template.imageFile",
+                "template.imageFile",
+                format!("image file does not exist: {}", path.display()),
+            );
+        }
         if template.image_file.is_some() && template.image_url.is_some() {
             self.error(
-                "template.image_source",
+                "template.imageFile",
                 "template.imageUrl",
-                "set either imageFile or imageUrl, not both",
+                "set either imageFile or imageUrl, not both: pick one",
             );
         }
         if template.image_url.is_some() && template.image_checksum.is_none() {
             self.error(
-                "template.checksum",
+                "template.imageChecksum",
                 "template.imageChecksum",
                 "a custom imageUrl requires imageChecksum",
             );
+        }
+        if let Some(checksum) = &template.image_checksum {
+            let valid_length = matches!(checksum.len(), 64 | 128);
+            let all_hex = checksum.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !valid_length || !all_hex {
+                self.error(
+                    "template.checksumAlgorithm",
+                    "template.imageChecksum",
+                    format!(
+                        "cannot infer sha256/sha512: expected 64 or 128 hex characters, found {} characters",
+                        checksum.len()
+                    ),
+                );
+            }
         }
     }
 

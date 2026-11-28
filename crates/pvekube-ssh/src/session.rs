@@ -9,6 +9,9 @@ use russh::ChannelMsg;
 use russh::client::{self, Handle};
 use russh::keys::ssh_key::{self, PublicKey};
 use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use russh_sftp::client::SftpSession;
+use russh_sftp::protocol::OpenFlags;
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use crate::error::SshError;
@@ -310,6 +313,44 @@ fn collect_channel_exit(exit_code: Option<u32>) -> Result<u32, SshError> {
     exit_code.ok_or(SshError::NoExitStatus)
 }
 
+/// SFTP write chunk size.
+const SFTP_CHUNK_SIZE: usize = 256 * 1024;
+
+/// Stream a local file into `writer` in fixed-size chunks, without buffering
+/// the whole file. Kept generic so it is testable against an in-memory sink.
+pub(crate) async fn stream_file<W>(writer: &mut W, path: &std::path::Path) -> Result<(), SshError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|source| SshError::LocalRead {
+            path: path.to_owned(),
+            source,
+        })?;
+    let mut buffer = vec![0u8; SFTP_CHUNK_SIZE];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|source| SshError::LocalRead {
+                path: path.to_owned(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..read])
+            .await
+            .map_err(|source| SshError::RemoteWrite {
+                path: path.to_owned(),
+                source,
+            })?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl crate::RemoteExec for SshSession {
     async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
@@ -345,6 +386,27 @@ impl crate::RemoteExec for SshSession {
             source,
         })?;
         self.write_bytes(remote_path, &contents).await
+    }
+
+    async fn upload_file(&self, local: &std::path::Path, remote: &str) -> Result<(), SshError> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        let sftp = SftpSession::new(channel.into_stream()).await?;
+        let mut file = sftp
+            .open_with_flags(
+                remote,
+                OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+            )
+            .await?;
+        stream_file(&mut file, local).await?;
+        file.shutdown()
+            .await
+            .map_err(|source| SshError::RemoteWrite {
+                path: local.to_owned(),
+                source,
+            })?;
+        sftp.close().await?;
+        Ok(())
     }
 
     async fn read_file(&self, remote_path: &str) -> Result<Vec<u8>, SshError> {
@@ -430,5 +492,74 @@ mod tests {
         let target = SshTarget::new("kube", "192.168.10.11", 22);
         assert_eq!(target.user, "kube");
         assert_eq!(target.port, 22);
+    }
+
+    #[tokio::test]
+    async fn stream_file_copies_byte_for_byte_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.bin");
+        let len = SFTP_CHUNK_SIZE * 2 + 123;
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let mut sink: Vec<u8> = Vec::new();
+        stream_file(&mut sink, &path).await.unwrap();
+        assert_eq!(sink.len(), len);
+        assert_eq!(sink, data);
+    }
+
+    #[tokio::test]
+    async fn stream_file_missing_local_is_local_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+
+        let mut sink: Vec<u8> = Vec::new();
+        let error = stream_file(&mut sink, &missing).await.unwrap_err();
+        assert!(matches!(error, SshError::LocalRead { .. }), "got {error:?}");
+    }
+
+    #[tokio::test]
+    async fn upload_file_is_object_safe_on_a_trait_object() {
+        struct Fake;
+        #[async_trait]
+        impl crate::RemoteExec for Fake {
+            async fn exec(&self, _command: &str) -> Result<ExecOutput, SshError> {
+                Ok(ExecOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+
+            async fn upload(
+                &self,
+                _local: &std::path::Path,
+                _remote: &str,
+            ) -> Result<(), SshError> {
+                Ok(())
+            }
+
+            async fn upload_file(
+                &self,
+                _local: &std::path::Path,
+                _remote: &str,
+            ) -> Result<(), SshError> {
+                Ok(())
+            }
+
+            async fn read_file(&self, _remote: &str) -> Result<Vec<u8>, SshError> {
+                Ok(Vec::new())
+            }
+
+            async fn write_file(&self, _remote: &str, _contents: &[u8]) -> Result<(), SshError> {
+                Ok(())
+            }
+        }
+
+        let session: Box<dyn crate::RemoteExec> = Box::new(Fake);
+        session
+            .upload_file(std::path::Path::new("local"), "/tmp/remote")
+            .await
+            .unwrap();
     }
 }

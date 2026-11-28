@@ -10,9 +10,12 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 russh.workspace = true
+# 4.0 is decoupled from the `russh` crate (russh is a dev-dep only there), so it
+# builds against the workspace `russh = 0.65.4` with no version conflict.
+russh-sftp = "4.0.0"
 secrecy.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 zeroize.workspace = true
 
 [dev-dependencies]

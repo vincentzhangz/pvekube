@@ -3,7 +3,7 @@
 //! config + resolved nodes, which makes it unit-testable without mocks.
 
 use pvekube_core::catalog::CloudImage;
-use pvekube_core::config::ClusterConfig;
+use pvekube_core::config::{ClusterConfig, TemplateStrategy};
 use pvekube_core::plan::ResolvedNode;
 use pvekube_proxmox::Params;
 
@@ -22,12 +22,14 @@ pub fn image_filename(image: &CloudImage) -> String {
         .to_owned()
 }
 
-/// qemu parameters creating the golden template VM (UEFI/q35, virtio-scsi,
-/// guest agent, no disk yet — the image is imported next).
-pub fn template_create_params(config: &ClusterConfig, image: &CloudImage) -> Params {
+/// qemu parameters common to every golden-template build path: hardware,
+/// networking, and the ownership tags, whose `image=<checksum>` entry makes
+/// drift visible on later reads. The disk/cloud-init devices are added by the
+/// caller because they differ per import path (API `import-from` versus
+/// `qm importdisk`).
+pub fn template_base_params(config: &ClusterConfig, checksum: &str) -> Params {
     let storage = &config.proxmox.storage;
     let bridge = &config.proxmox.bridge;
-    let filename = image_filename(image);
     params(vec![
         (
             "name",
@@ -40,39 +42,78 @@ pub fn template_create_params(config: &ClusterConfig, image: &CloudImage) -> Par
         ("cores", config.servers.defaults.cpu.to_string()),
         ("memory", config.servers.defaults.memory_mib.to_string()),
         ("scsihw", "virtio-scsi-pci".to_owned()),
-        (
-            "scsi0",
-            format!("{storage}:0,import-from={storage}:import/{filename}"),
-        ),
-        ("ide2", format!("{storage}:cloudinit")),
         ("agent", "1".to_owned()),
         ("net0", format!("virtio,bridge={bridge}")),
         ("boot", "order=scsi0".to_owned()),
         ("serial0", "socket".to_owned()),
         ("vga", "serial0".to_owned()),
-        ("template", "1".to_owned()),
-        (
-            "tags",
-            format!(
-                "pvekube,role=template,os={}-{},arch={}",
-                config.os.distro.as_str(),
-                config.os.version,
-                config.os.arch.as_str()
-            ),
-        ),
+        ("tags", template_tags(config, checksum)),
     ])
 }
 
-/// qemu clone parameters for one resolved node.
+/// `template_base_params` plus the disk/cloud-init devices and the template
+/// flag used by the API import path (`download-url`, or storage `upload` with
+/// `content=import`, which lands the disk as `import/<filename>`).
+pub fn template_create_params(config: &ClusterConfig, filename: &str, checksum: &str) -> Params {
+    let storage = &config.proxmox.storage;
+    let mut list = template_base_params(config, checksum);
+    list.extend(params(vec![
+        (
+            "scsi0",
+            format!("{storage}:0,import-from={storage}:import/{filename}"),
+        ),
+        ("ide2", format!("{storage}:cloudinit")),
+        ("template", "1".to_owned()),
+    ]));
+    list
+}
+
+/// Ownership tags for the golden template, including the image digest the
+/// template was built from.
+pub fn template_tags(config: &ClusterConfig, checksum: &str) -> String {
+    format!(
+        "pvekube,role=template,os={}-{},arch={},image={}",
+        config.os.distro.as_str(),
+        config.os.version,
+        config.os.arch.as_str(),
+        checksum12(checksum)
+    )
+}
+
+/// First 12 characters of a digest: enough to spot drift, short enough for a
+/// Proxmox tag.
+pub fn checksum12(checksum: &str) -> &str {
+    &checksum[..12.min(checksum.len())]
+}
+
+/// VMID of the golden template for the `index`-th Proxmox node under the
+/// configured strategy.
+pub fn template_vmid(config: &ClusterConfig, index: usize) -> u32 {
+    match config.template.strategy {
+        TemplateStrategy::Migrate => config.template.vmid,
+        TemplateStrategy::PerNode => config
+            .template
+            .vmid
+            .saturating_add(u32::try_from(index).unwrap_or(u32::MAX)),
+    }
+}
+
+/// One qemu parameter list rendered as `qm` CLI flags (`--name x --ostype l26`).
+pub fn qm_flags(params: &Params) -> Vec<String> {
+    let mut flags = Vec::new();
+    for (key, value) in params {
+        flags.push(format!("--{key}"));
+        flags.push(value.clone());
+    }
+    flags
+}
+
+/// qemu clone parameters for one resolved node. Cloning happens on the node
+/// that holds the template (local storage); the caller migrates the result
+/// when the node's target differs.
 pub fn clone_params(config: &ClusterConfig, node: &ResolvedNode, _new_vmid: u32) -> Params {
     params(vec![
         ("name", node.name.clone()),
-        (
-            "target",
-            node.proxmox_node
-                .clone()
-                .unwrap_or_else(|| config.proxmox.nodes[0].clone()),
-        ),
         ("cores", node.cpu.to_string()),
         ("memory", node.memory_mib.to_string()),
         ("balloon", "0".to_owned()),
@@ -441,6 +482,7 @@ mod tests {
                     env: "PVE_TOKEN".to_owned(),
                 },
                 tls_fingerprint: None,
+                ssh_user: None,
                 storage: "local-lvm".to_owned(),
                 bridge: "vmbr0".to_owned(),
                 nodes: vec!["pve1".to_owned()],
@@ -453,6 +495,7 @@ mod tests {
             template: TemplateSection {
                 vmid: 9000,
                 auto_create: true,
+                strategy: TemplateStrategy::default(),
                 image_file: None,
                 image_url: None,
                 image_checksum: None,
@@ -518,7 +561,8 @@ mod tests {
         let config = config();
         let image = pvekube_core::catalog::cloud_image(&Distro::Debian, "12", &Arch::Amd64)
             .expect("catalog image");
-        let params = template_create_params(&config, image);
+        let filename = image_filename(image);
+        let params = template_create_params(&config, &filename, image.checksum);
         let get = |key: &str| {
             params
                 .iter()
@@ -536,6 +580,11 @@ mod tests {
         );
         let tags = get("tags");
         assert!(tags.contains("pvekube") && tags.contains("role=template"));
+        // The image digest is a tag so drift is visible without a rebuild.
+        assert!(
+            tags.contains(&format!("image={}", &image.checksum[..12])),
+            "{tags}"
+        );
     }
 
     #[test]
@@ -558,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_params_pin_target_and_tags() {
+    fn clone_params_carry_tags_without_a_target() {
         let config = config();
         let node = server_node();
         let params = clone_params(&config, &node, 101);
@@ -570,9 +619,21 @@ mod tests {
                 .expect("param")
         };
         assert_eq!(get("name"), "k3s-server-1");
-        assert_eq!(get("target"), "pve1");
+        // The clone is local; the phase migrates the result when the target
+        // node differs (local storage cannot be cloned across nodes).
+        assert!(params.iter().all(|(key, _)| key != "target"));
         assert_eq!(get("tags"), "pvekube,cluster=prod,role=server");
         assert_eq!(get("memory"), "2048");
+    }
+
+    #[test]
+    fn template_vmid_follows_the_strategy() {
+        let mut config = config();
+        assert_eq!(template_vmid(&config, 0), 9000);
+        assert_eq!(template_vmid(&config, 2), 9000);
+        config.template.strategy = TemplateStrategy::PerNode;
+        assert_eq!(template_vmid(&config, 0), 9000);
+        assert_eq!(template_vmid(&config, 2), 9002);
     }
 
     #[test]

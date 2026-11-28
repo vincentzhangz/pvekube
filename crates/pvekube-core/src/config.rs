@@ -122,6 +122,8 @@ pub struct ProxmoxSection {
         skip_serializing_if = "Option::is_none"
     )]
     pub tls_fingerprint: Option<String>,
+    #[serde(rename = "sshUser", default, skip_serializing_if = "Option::is_none")]
+    pub ssh_user: Option<String>,
     pub storage: String,
     pub bridge: String,
     pub nodes: Vec<String>,
@@ -205,12 +207,25 @@ pub struct OsSection {
     pub arch: Arch,
 }
 
+/// How golden templates are laid out across Proxmox nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TemplateStrategy {
+    /// One template on the first node; clones migrate to their target node.
+    #[default]
+    Migrate,
+    /// One template per Proxmox node; clones stay local.
+    PerNode,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TemplateSection {
     pub vmid: u32,
     #[serde(default = "default_true")]
     pub auto_create: bool,
+    #[serde(default)]
+    pub strategy: TemplateStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,5 +533,22 @@ impl Default for IstioSection {
             ingress_gateway: IngressGateway::default(),
             inject_namespaces: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_strategy_round_trips_kebab_case() {
+        let migrate: TemplateStrategy = serde_yaml_ng::from_str("migrate").expect("migrate");
+        assert_eq!(migrate, TemplateStrategy::Migrate);
+        let per_node: TemplateStrategy = serde_yaml_ng::from_str("per-node").expect("per-node");
+        assert_eq!(per_node, TemplateStrategy::PerNode);
+        assert_eq!(
+            serde_yaml_ng::to_string(&TemplateStrategy::PerNode).expect("serialize"),
+            "per-node\n"
+        );
     }
 }

@@ -38,6 +38,16 @@ pub enum SshError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("failed to stream {path} to the remote node: {source}")]
+    RemoteWrite {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("SFTP transfer failed: {source}")]
+    Sftp {
+        #[from]
+        source: russh_sftp::client::error::Error,
+    },
     #[error("failed to read key {path}: {source}")]
     KeyRead {
         path: PathBuf,

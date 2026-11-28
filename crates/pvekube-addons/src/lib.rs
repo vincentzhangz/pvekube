@@ -73,6 +73,7 @@ pub(crate) mod tests {
                     env: "PVE_TOKEN".to_owned(),
                 },
                 tls_fingerprint: None,
+                ssh_user: None,
                 storage: "local-lvm".to_owned(),
                 bridge: "vmbr0".to_owned(),
                 nodes: vec!["pve1".to_owned()],
@@ -85,6 +86,7 @@ pub(crate) mod tests {
             template: TemplateSection {
                 vmid: 9000,
                 auto_create: true,
+                strategy: pvekube_core::TemplateStrategy::default(),
                 image_file: None,
                 image_url: None,
                 image_checksum: None,

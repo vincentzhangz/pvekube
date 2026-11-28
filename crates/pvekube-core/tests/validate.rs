@@ -100,6 +100,72 @@ fn eol_os_is_rejected() {
     assert_error(&report, "os.eol");
 }
 
+fn with_template(mutate: impl FnOnce(&mut Value)) -> ValidationReport {
+    let mut value: Value = serde_yaml_ng::from_str(FIXTURE).expect("fixture is YAML");
+    mutate(&mut value["template"]);
+    validate(&from_value(value))
+}
+
+fn assert_no_code(report: &ValidationReport, code: &str) {
+    assert!(
+        !report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == code),
+        "unexpected {code}, got:\n{report}"
+    );
+}
+
+#[test]
+fn missing_image_file_is_rejected() {
+    let report = with_template(|template| {
+        template["imageFile"] = "/nonexistent/pvekube-image.qcow2".into();
+    });
+    assert_error(&report, "template.imageFile");
+}
+
+#[test]
+fn both_image_sources_are_rejected() {
+    let report = with_template(|template| {
+        template["imageFile"] = "Cargo.toml".into();
+        template["imageUrl"] = "https://example.com/image.qcow2".into();
+        template["imageChecksum"] = "a".repeat(64).into();
+    });
+    assert_error(&report, "template.imageFile");
+}
+
+#[test]
+fn image_url_without_checksum_is_rejected() {
+    let report = with_template(|template| {
+        template["imageUrl"] = "https://example.com/image.qcow2".into();
+    });
+    assert_error(&report, "template.imageChecksum");
+}
+
+#[test]
+fn checksum_with_wrong_length_is_rejected() {
+    let report = with_template(|template| {
+        template["imageUrl"] = "https://example.com/image.qcow2".into();
+        template["imageChecksum"] = "abcd".into();
+    });
+    assert_error(&report, "template.checksumAlgorithm");
+}
+
+#[test]
+fn valid_image_checksums_produce_no_template_errors() {
+    for checksum in ["a".repeat(64), "b".repeat(128)] {
+        let length = checksum.len();
+        let report = with_template(|template| {
+            template["imageUrl"] = "https://example.com/image.qcow2".into();
+            template["imageChecksum"] = checksum.clone().into();
+        });
+        assert_no_code(&report, "template.imageFile");
+        assert_no_code(&report, "template.imageChecksum");
+        assert_no_code(&report, "template.checksumAlgorithm");
+        assert!(report.is_ok(), "{length}-char checksum:\n{report}");
+    }
+}
+
 #[test]
 fn parse_errors_include_the_field_path() {
     let yaml = FIXTURE.replace("apiVIP: 192.168.10.50", "apiVIP: not-an-ip");

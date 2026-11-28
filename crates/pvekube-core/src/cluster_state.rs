@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::StateError;
 
 /// Bump when the on-disk shape of `state.json` changes.
-pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const STATE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateRecord {
@@ -40,8 +40,9 @@ pub struct PhaseRecord {
 pub struct ClusterState {
     #[serde(default = "default_state_schema")]
     pub schema_version: u32,
+    /// Golden-template cache keyed by Proxmox node.
     #[serde(default)]
-    pub template: Option<TemplateRecord>,
+    pub templates: BTreeMap<String, TemplateRecord>,
     /// Agent name → assigned address and VM id.
     #[serde(default)]
     pub nodes: BTreeMap<String, NodeRecord>,
@@ -59,7 +60,7 @@ impl Default for ClusterState {
     fn default() -> Self {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
-            template: None,
+            templates: BTreeMap::new(),
             nodes: BTreeMap::new(),
             phases: BTreeMap::new(),
             api_endpoint: None,
@@ -97,10 +98,23 @@ impl ClusterState {
 /// Load `state.json`; a missing file is a fresh default (first run).
 pub fn load_cluster_state(path: &Path) -> Result<ClusterState, StateError> {
     match std::fs::read_to_string(path) {
-        Ok(content) => serde_json::from_str(&content).map_err(|error| StateError::Write {
-            path: path.to_owned(),
-            source: std::io::Error::other(error.to_string()),
-        }),
+        Ok(content) => {
+            let mut state: ClusterState =
+                serde_json::from_str(&content).map_err(|error| StateError::Write {
+                    path: path.to_owned(),
+                    source: std::io::Error::other(error.to_string()),
+                })?;
+            if state.schema_version < STATE_SCHEMA_VERSION {
+                eprintln!(
+                    "note: {} was written by an older pvekube (schema {}); re-building the template cache",
+                    path.display(),
+                    state.schema_version
+                );
+                state.templates.clear();
+                state.schema_version = STATE_SCHEMA_VERSION;
+            }
+            Ok(state)
+        }
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(ClusterState::default()),
         Err(source) => Err(StateError::Read {
             path: path.to_owned(),
@@ -185,6 +199,69 @@ mod tests {
         assert_eq!(
             assignments.get("k3s-agent-1"),
             Some(&"192.168.10.21".parse::<Ipv4Addr>().expect("ip"))
+        );
+    }
+
+    #[test]
+    fn templates_round_trip_per_proxmox_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let mut state = ClusterState::default();
+        state.templates.insert(
+            "pve1".to_owned(),
+            TemplateRecord {
+                vmid: 9000,
+                image_checksum: "aaaa".to_owned(),
+                created_at: "2026-11-28T00:00:00Z".to_owned(),
+            },
+        );
+        state.templates.insert(
+            "pve2".to_owned(),
+            TemplateRecord {
+                vmid: 9001,
+                image_checksum: "bbbb".to_owned(),
+                created_at: "2026-11-28T01:00:00Z".to_owned(),
+            },
+        );
+        save_cluster_state(&path, &state).expect("save");
+        let reloaded = load_cluster_state(&path).expect("reload");
+        assert_eq!(reloaded, state);
+        assert_eq!(reloaded.templates.len(), 2);
+        assert_eq!(reloaded.templates["pve2"].vmid, 9001);
+    }
+
+    #[test]
+    fn schema_v1_state_drops_templates_but_keeps_nodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let legacy = r#"{
+            "schema_version": 1,
+            "template": {
+                "vmid": 9000,
+                "image_checksum": "deadbeef",
+                "created_at": "2026-11-28T00:00:00Z"
+            },
+            "nodes": {
+                "k3s-agent-1": {
+                    "vmid": 101,
+                    "ip": "192.168.10.21",
+                    "proxmox_node": "pve1"
+                }
+            },
+            "phases": {}
+        }"#;
+        std::fs::write(&path, legacy).expect("write legacy");
+
+        let loaded = load_cluster_state(&path).expect("load legacy");
+        assert_eq!(loaded.schema_version, STATE_SCHEMA_VERSION);
+        assert!(
+            loaded.templates.is_empty(),
+            "legacy template record must be dropped"
+        );
+        assert_eq!(
+            loaded.nodes.get("k3s-agent-1").map(|record| record.vmid),
+            Some(101),
+            "node records survive the schema bump"
         );
     }
 }

@@ -592,6 +592,12 @@
           },
           "type": "array"
         },
+        "sshUser": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "storage": {
           "type": "string"
         },
@@ -802,6 +808,10 @@
             "null"
           ]
         },
+        "strategy": {
+          "$ref": "#/$defs/TemplateStrategy",
+          "default": "migrate"
+        },
         "vmid": {
           "format": "uint32",
           "minimum": 0,
@@ -812,6 +822,21 @@
         "vmid"
       ],
       "type": "object"
+    },
+    "TemplateStrategy": {
+      "description": "How golden templates are laid out across Proxmox nodes.",
+      "oneOf": [
+        {
+          "const": "migrate",
+          "description": "One template on the first node; clones migrate to their target node.",
+          "type": "string"
+        },
+        {
+          "const": "per-node",
+          "description": "One template per Proxmox node; clones stay local.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

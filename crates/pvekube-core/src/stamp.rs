@@ -277,6 +277,7 @@ mod tests {
                     env: "PVE_TOKEN_SECRET".to_owned(),
                 },
                 tls_fingerprint: None,
+                ssh_user: None,
                 storage: "local-lvm".to_owned(),
                 bridge: "vmbr0".to_owned(),
                 nodes: vec!["pve1".to_owned()],
@@ -289,6 +290,7 @@ mod tests {
             template: TemplateSection {
                 vmid: 9000,
                 auto_create: true,
+                strategy: crate::config::TemplateStrategy::default(),
                 image_file: None,
                 image_url: None,
                 image_checksum: None,

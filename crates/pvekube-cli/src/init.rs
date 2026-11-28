@@ -261,6 +261,7 @@ fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
                 env: options.token_secret_env.clone(),
             },
             tls_fingerprint: options.tls_fingerprint.clone(),
+            ssh_user: None,
             storage: options.storage.clone(),
             bridge: options.bridge.clone(),
             nodes: options.proxmox_nodes.clone(),
@@ -273,6 +274,7 @@ fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
         template: TemplateSection {
             vmid: options.template_vmid,
             auto_create: true,
+            strategy: pvekube_core::TemplateStrategy::default(),
             image_file: None,
             image_url: None,
             image_checksum: None,

@@ -4,7 +4,6 @@
 use anyhow::{Result, bail};
 use serde_json::json;
 
-use pvekube_core::catalog;
 use pvekube_core::config::ClusterConfig;
 use pvekube_core::plan::NodeRole;
 use pvekube_core::state::ClusterPaths;
@@ -23,24 +22,32 @@ pub fn up_preview(config: &ClusterConfig, paths: &ClusterPaths, json_output: boo
     let plan = pvekube_core::build_plan(config, &existing_agents)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
-    let image = catalog::cloud_image(&config.os.distro, &config.os.version, &config.os.arch);
+    let image = pvekube_k3s::phases::resolve_image_source(config, None).ok();
     let state = pvekube_core::load_cluster_state(&paths.state)?;
-    let template_action = match &state.template {
-        Some(record) => format!(
-            "reuse template vmid {} (built from {})",
+    let template_action = match state.templates.iter().next() {
+        Some((node, record)) => format!(
+            "reuse {} template(s), e.g. vmid {} on {node} (built from {})",
+            state.templates.len(),
             record.vmid,
-            &record.image_checksum[..12]
+            &record.image_checksum[..12.min(record.image_checksum.len())]
         ),
-        None => match image {
-            Some(image) => format!(
-                "create template vmid {} from {} ({} {})",
-                plan.template_vmid,
-                image.url,
-                image.algorithm.as_str(),
-                &image.checksum[..12.min(image.checksum.len())]
-            ),
-            None => "create template (custom image)".to_owned(),
-        },
+        None => {
+            let planned: Vec<String> = plan
+                .template_vmids
+                .iter()
+                .map(|(node, vmid)| format!("vmid {vmid} on {node}"))
+                .collect();
+            match &image {
+                Some(source) => format!(
+                    "create {} from {} ({} {})",
+                    planned.join(", "),
+                    source.url().unwrap_or("the local image"),
+                    source.algorithm().as_str(),
+                    source.checksum12()
+                ),
+                None => format!("create {} (custom image)", planned.join(", ")),
+            }
+        }
     };
 
     let first_server = plan.servers.first();
@@ -151,14 +158,19 @@ pub fn down_preview(config: &ClusterConfig, paths: &ClusterPaths) -> Result<()> 
             record.vmid, record.proxmox_node
         );
     }
-    println!(
-        "\ntemplate vmid {} is preserved (pass --include-template to include it)",
-        state
-            .template
-            .as_ref()
-            .map(|t| t.vmid)
-            .unwrap_or(config.template.vmid)
-    );
+    if state.templates.is_empty() {
+        println!(
+            "\ntemplate vmid {} is preserved (pass --include-template to include it)",
+            config.template.vmid
+        );
+    } else {
+        for (node, record) in &state.templates {
+            println!(
+                "\ntemplate vmid {} on {node} is preserved (pass --include-template to include it)",
+                record.vmid
+            );
+        }
+    }
     Ok(())
 }
 
