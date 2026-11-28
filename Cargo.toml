@@ -21,10 +21,12 @@ authors = ["pvekube contributors"]
 pvekube-core = { path = "crates/pvekube-core" }
 pvekube-proxmox = { path = "crates/pvekube-proxmox" }
 pvekube-ssh = { path = "crates/pvekube-ssh" }
+pvekube-tui = { path = "crates/pvekube-tui" }
 pvekube-k3s = { path = "crates/pvekube-k3s" }
 pvekube-addons = { path = "crates/pvekube-addons" }
 
 anyhow = "1.0.105"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 async-trait = "0.1.92"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 ipnet = { version = "2.12.2", features = ["serde", "schemars1"] }

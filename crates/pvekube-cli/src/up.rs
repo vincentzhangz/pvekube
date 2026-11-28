@@ -2,6 +2,7 @@
 //! headlessly with a terminal renderer.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,7 +100,19 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
     ];
 
     let events = EventBus::default();
-    let renderer = tokio::spawn(render(events.subscribe(), json_output));
+    let interactive = std::io::stdout().is_terminal() && !json_output;
+    let renderer = if interactive {
+        let bus_clone = events.clone();
+        tokio::spawn(async move {
+            // The TUI owns stdout; poll its channel on a blocking-ish loop.
+            let success = pvekube_tui::run_view(&bus_clone, true).await;
+            if !success {
+                eprintln!("==> run failed (viewer quit)");
+            }
+        })
+    } else {
+        tokio::spawn(render(events.subscribe(), json_output))
+    };
 
     let cancel = CancellationToken::new();
     let cancel_for_signal = cancel.clone();
