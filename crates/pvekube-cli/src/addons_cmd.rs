@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use pvekube_addons::{apply_addon, KubeClient, KubeApplier};
+use pvekube_addons::{KubeApplier, KubeClient, apply_addon};
 
 pub fn list(config: &pvekube_core::ClusterConfig) {
     let (addon, enabled, deps) = ("ADDON", "ENABLED", "DEPENDS ON");

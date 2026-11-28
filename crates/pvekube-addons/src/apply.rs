@@ -5,7 +5,6 @@
 use async_trait::async_trait;
 use std::time::{Duration, Instant};
 
-
 use crate::addon::{Addon, AddonError, RenderedAddon};
 use crate::kube::KubeApplier;
 

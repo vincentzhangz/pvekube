@@ -1,0 +1,454 @@
+//! Day-2 commands: `down`, `scale`, `upgrade`, `status` (Proxmox-side),
+//! `doctor`, `ssh`, and `images`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use secrecy::SecretString;
+
+use pvekube_core::config::{ClusterConfig, SecretRef};
+use pvekube_core::plan::{ClusterPlan, NodeRole};
+use pvekube_core::state::ClusterPaths;
+use pvekube_proxmox::{ProxmoxApi, ProxmoxClient};
+
+/// Build the Proxmox client from the cluster config (env/file secrets).
+pub fn build_proxmox_client(config: &ClusterConfig) -> Result<ProxmoxClient> {
+    let secret = match &config.proxmox.token_secret {
+        SecretRef::Env { env } => {
+            let value = std::env::var(env)
+                .with_context(|| format!("environment variable {env} is not set"))?;
+            SecretString::from(value)
+        }
+        SecretRef::File { file } => {
+            let value = std::fs::read_to_string(file)
+                .with_context(|| format!("failed to read {}", file.display()))?;
+            SecretString::from(value.trim().to_owned())
+        }
+        SecretRef::Keyring { .. } => {
+            bail!("keyring token storage is not available yet; use env or file")
+        }
+    };
+    ProxmoxClient::with_token_pinned(
+        &config.proxmox.endpoint,
+        config.proxmox.token_id.clone(),
+        secret,
+        config.proxmox.tls_fingerprint.as_deref(),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+pub async fn load_context(
+    config_path: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> Result<(
+    ClusterConfig,
+    ClusterPaths,
+    Arc<dyn ProxmoxApi>,
+    ClusterPlan,
+)> {
+    let config_path = config_path.context("--config is required")?;
+    let config = pvekube_core::from_path(config_path)
+        .with_context(|| format!("failed to load {}", config_path.display()))?;
+    let report = pvekube_core::validate(&config);
+    if !report.is_ok() {
+        eprintln!("{report}");
+        bail!("config has validation errors");
+    }
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = ClusterPaths::new(&home, &config.cluster.name)?;
+    let client: Arc<dyn ProxmoxApi> = Arc::new(build_proxmox_client(&config)?);
+    let existing_agents = pvekube_core::load_cluster_state(&paths.state)
+        .map(|state| state.agent_assignments())
+        .unwrap_or_default();
+    let plan = pvekube_core::build_plan(&config, &existing_agents)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok((config, paths, client, plan))
+}
+
+/// `pvekube down`: stop and destroy VMs tagged for this cluster.
+pub async fn down(
+    config: &ClusterConfig,
+    client: &Arc<dyn ProxmoxApi>,
+    state: &pvekube_core::ClusterState,
+    include_template: bool,
+    yes: bool,
+) -> Result<()> {
+    let mut targets: Vec<(String, u32)> = Vec::new();
+    for record in state.nodes.values() {
+        targets.push((record.proxmox_node.clone(), record.vmid));
+    }
+    if include_template {
+        targets.push((
+            config.proxmox.nodes[0].clone(),
+            state
+                .template
+                .as_ref()
+                .map(|template| template.vmid)
+                .unwrap_or(config.template.vmid),
+        ));
+    }
+    if targets.is_empty() {
+        println!(
+            "no VMs recorded for cluster '{}'; nothing to do",
+            config.cluster.name
+        );
+        return Ok(());
+    }
+    if !yes {
+        println!("this will DESTROY the following VMs:");
+        for (node, vmid) in &targets {
+            println!("  {node}: vmid {vmid}");
+        }
+        anyhow::bail!("pass --yes to confirm");
+    }
+    for (node, vmid) in &targets {
+        println!("==> destroying {node}: vmid {vmid}");
+        if let Ok(upid) = client.stop_qemu(node, *vmid).await {
+            let _ = client.wait_task(&upid, Duration::from_secs(300)).await;
+        }
+        let upid = client
+            .delete_qemu(node, *vmid)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        client
+            .wait_task(&upid, Duration::from_secs(300))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    println!("done");
+    Ok(())
+}
+
+/// `pvekube status --json`: VM ownership and cluster state summary.
+pub fn status_summary(
+    config: &ClusterConfig,
+    state: &pvekube_core::ClusterState,
+    json_output: bool,
+) {
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "cluster": &config.cluster.name,
+                "template": &state.template,
+                "nodes": &state.nodes,
+                "convergedPhases": state.phases.keys().collect::<Vec<_>>(),
+                "apiEndpoint": &state.api_endpoint,
+            }))
+            .expect("state is JSON-serializable")
+        );
+    } else {
+        println!("cluster: {}", config.cluster.name);
+        println!(
+            "template: {}",
+            state
+                .template
+                .as_ref()
+                .map(|t| t.vmid.to_string())
+                .unwrap_or_else(|| "not built".to_owned())
+        );
+        println!("nodes:");
+        for (name, record) in &state.nodes {
+            println!(
+                "  {name:<22} vmid {} @ {}",
+                record.vmid, record.proxmox_node
+            );
+        }
+        if let Some(endpoint) = &state.api_endpoint {
+            println!("api endpoint: {endpoint}");
+        }
+    }
+}
+
+/// `pvekube doctor`: local environment checks, exit non-zero on problems.
+pub async fn doctor(config: Option<&ClusterConfig>, home: &Path) -> Result<()> {
+    let mut failures = 0;
+
+    // 1. Home directory layout
+    match std::fs::metadata(home) {
+        Ok(meta) if meta.is_dir() => println!("ok   state dir {}", home.display()),
+        Ok(_) => {
+            eprintln!("fail state dir {} is not a directory", home.display());
+            failures += 1;
+        }
+        Err(_) => println!("warn state dir {} does not exist yet", home.display()),
+    }
+
+    // 2. Toolchain + pinned versions
+    println!(
+        "ok   pvekube {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("PVEKUBE_GIT_COMMIT").unwrap_or("unknown")
+    );
+
+    // 3. Per-cluster checks when a config is loaded
+    if let Some(config) = config {
+        // Token secret resolvable?
+        match &config.proxmox.token_secret {
+            SecretRef::Env { env } => match std::env::var(env) {
+                Ok(value) if !value.is_empty() => println!("ok   token env {env} is set"),
+                _ => {
+                    eprintln!("fail token env {env} is not set or empty");
+                    failures += 1;
+                }
+            },
+            SecretRef::File { file } => match std::fs::read_to_string(file) {
+                Ok(value) if !value.trim().is_empty() => {
+                    println!("ok   token file {}", file.display())
+                }
+                _ => {
+                    eprintln!("fail token file {} missing or empty", file.display());
+                    failures += 1;
+                }
+            },
+            SecretRef::Keyring { keyring } => {
+                println!("warn keyring entry {keyring} not checked (keyring support pending)")
+            }
+        }
+
+        // SSH key readable + fingerprint matches?
+        let key = shellexpand(&config.ssh.private_key_file);
+        match pvekube_ssh::load_private_key(&key, None) {
+            Ok(loaded) => {
+                println!("ok   ssh key {} ({})", key.display(), loaded.fingerprint);
+                if let Some(stored) = &config.ssh.fingerprint
+                    && !pvekube_ssh::fingerprints_match(stored, &loaded.fingerprint)
+                {
+                    eprintln!("fail ssh fingerprint changed (config: {stored})");
+                    failures += 1;
+                }
+            }
+            Err(error) => {
+                eprintln!("fail ssh key {}: {error}", key.display());
+                failures += 1;
+            }
+        }
+
+        // Proxmox reachable + token works?
+        match build_proxmox_client(config) {
+            Ok(client) => match client.version().await {
+                Ok(version) => println!(
+                    "ok   proxmox {} (version {})",
+                    config.proxmox.endpoint,
+                    version.version.as_deref().unwrap_or("unknown")
+                ),
+                Err(error) => {
+                    eprintln!("fail proxmox {}: {error}", config.proxmox.endpoint);
+                    failures += 1;
+                }
+            },
+            Err(error) => {
+                eprintln!("fail proxmox client: {error}");
+                failures += 1;
+            }
+        }
+
+        // Guest OS catalog status
+        if let Some(image) = pvekube_core::catalog::os_image(&config.os.distro, &config.os.version)
+        {
+            println!(
+                "ok   guest OS {} {} ({})",
+                config.os.distro.as_str(),
+                config.os.version,
+                match image.status {
+                    pvekube_core::catalog::SupportStatus::Supported => "supported",
+                    pvekube_core::catalog::SupportStatus::Experimental => "experimental",
+                    pvekube_core::catalog::SupportStatus::Eol => "EOL",
+                }
+            );
+        } else {
+            eprintln!(
+                "fail guest OS {} {} not in catalog",
+                config.os.distro.as_str(),
+                config.os.version
+            );
+            failures += 1;
+        }
+    }
+
+    if failures > 0 {
+        bail!("{failures} doctor check(s) failed");
+    }
+    Ok(())
+}
+
+fn shellexpand(path: &Path) -> std::path::PathBuf {
+    if let Ok(rest) = path.strip_prefix("~")
+        && let Some(home) = std::env::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_owned()
+}
+
+/// `pvekube images list`: the embedded OS catalog.
+pub fn images_list(json_output: bool) {
+    if json_output {
+        let entries: Vec<serde_json::Value> = pvekube_core::catalog::OS_CATALOG
+            .iter()
+            .map(|image| {
+                serde_json::json!({
+                    "distro": image.distro.as_str(),
+                    "version": image.version,
+                    "status": match image.status {
+                        pvekube_core::catalog::SupportStatus::Supported => "supported",
+                        pvekube_core::catalog::SupportStatus::Experimental => "experimental",
+                        pvekube_core::catalog::SupportStatus::Eol => "eol",
+                    },
+                    "amd64Image": image.amd64.map(|img| img.url),
+                    "arm64Image": image.arm64.map(|img| img.url),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "images": entries }))
+                .expect("catalog is JSON-serializable")
+        );
+    } else {
+        let (distro, version, status, pinned) =
+            ("DISTRO", "VERSION", "STATUS", "PINNED IMAGES");
+        println!("{distro:<12} {version:<8} {status:<12} {pinned}");
+        for image in pvekube_core::catalog::OS_CATALOG {
+            let status = match image.status {
+                pvekube_core::catalog::SupportStatus::Supported => "supported",
+                pvekube_core::catalog::SupportStatus::Experimental => "experimental",
+                pvekube_core::catalog::SupportStatus::Eol => "eol",
+            };
+            let pinned = match (image.amd64, image.arm64) {
+                (Some(_), Some(_)) => "amd64 + arm64",
+                (Some(_), None) => "amd64",
+                (None, Some(_)) => "arm64",
+                (None, None) => "-",
+            };
+            println!(
+                "{:<12} {:<8} {:<12} {}",
+                image.distro.as_str(),
+                image.version,
+                status,
+                pinned
+            );
+        }
+    }
+}
+
+/// `pvekube ssh <node>`: launch the system ssh with the cluster key.
+pub fn ssh_to_node(config: &ClusterConfig, node_name: &str) -> Result<()> {
+    let plan = pvekube_core::build_plan(config, &Default::default())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let node = plan
+        .nodes()
+        .find(|node| node.name == node_name)
+        .context("no such node in the plan")?;
+    let key = shellexpand(&config.ssh.private_key_file);
+    let status = std::process::Command::new("ssh")
+        .arg("-i")
+        .arg(&key)
+        .arg("-o")
+        .arg("IdentitiesOnly=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg(format!("{}@{}", config.ssh.user, node.ip.addr()))
+        .status()
+        .context("failed to launch ssh")?;
+    if status.success() {
+        Ok(())
+    } else {
+        bail!("ssh exited with {status}");
+    }
+}
+
+/// `pvekube upgrade`: sequentially drain, re-install the pinned k3s
+/// binary, and restart each node (server-first, then agents).
+pub async fn upgrade(
+    config: &ClusterConfig,
+    paths: &ClusterPaths,
+    known_hosts: &Path,
+    auth: pvekube_ssh::SshAuth,
+    yes: bool,
+) -> Result<()> {
+    if !yes {
+        anyhow::bail!(
+            "this performs a rolling k3s upgrade to {}; pass --yes to confirm",
+            config.cluster.k3s_version
+        );
+    }
+    let existing_agents = pvekube_core::load_cluster_state(&paths.state)
+        .map(|state| state.agent_assignments())
+        .unwrap_or_default();
+    let plan = pvekube_core::build_plan(config, &existing_agents)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let version = &config.cluster.k3s_version;
+    let arch = config.os.arch;
+    let download = pvekube_k3s::params::k3s_download_url(version, arch);
+    let checksums = format!(
+        "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
+        pvekube_k3s::params::k3s_checksum_asset(arch)
+    );
+    let asset = pvekube_k3s::params::k3s_asset_name(arch);
+
+    let factory: Arc<dyn pvekube_k3s::phases::SshSessionFactory> =
+        Arc::new(pvekube_k3s::phases::RusshSessionFactory {
+            user: config.ssh.user.clone(),
+            auth,
+            known_hosts: pvekube_ssh::KnownHosts::at(known_hosts),
+            connect_timeout: Duration::from_secs(15),
+        });
+
+    let nodes: Vec<&pvekube_core::ResolvedNode> =
+        plan.servers.iter().chain(plan.agents.iter()).collect();
+    for node in nodes {
+        println!("==> upgrading {} to {version}", node.name);
+        let session = factory
+            .connect(node)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        // Drain (agents only; the API moves off servers via the VIP).
+        let is_server = node.role == NodeRole::Server;
+        if !is_server {
+            let drain = pvekube_k3s::params::k3s_node_ready_command(&node.name);
+            let _ = drain;
+            let _ = session
+                .exec(&format!(
+                    "sudo -n k3s kubectl drain {} --ignore-daemonsets --delete-emptydir-data --force",
+                    node.name
+                ))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        for command in
+            pvekube_k3s::params::k3s_install_commands(config, &download, &checksums, asset)
+        {
+            let output = session
+                .exec(&command)
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            if !output.success() {
+                bail!("{} failed: {}", command, output.stderr);
+            }
+        }
+        let restart = session
+            .exec("sudo -n systemctl restart k3s")
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if !restart.success() {
+            bail!("restart failed: {}", restart.stderr);
+        }
+        if !is_server {
+            let uncordon = session
+                .exec(&format!("sudo -n k3s kubectl uncordon {}", node.name))
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+            if !uncordon.success() {
+                bail!("uncordon failed: {}", uncordon.stderr);
+            }
+        }
+        println!("==> {} upgraded", node.name);
+    }
+    println!("rolling upgrade complete");
+    Ok(())
+}

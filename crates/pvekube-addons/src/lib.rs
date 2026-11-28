@@ -11,7 +11,6 @@ pub mod istio;
 pub mod kube;
 pub mod metallb;
 
-
 pub use addon::{Addon, AddonError, ChartSpec, RenderedAddon};
 pub use apply::{AddonState, addon_state, apply_addon};
 pub use istio::IstioAddon;

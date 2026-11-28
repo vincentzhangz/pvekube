@@ -134,6 +134,57 @@ struct InitArgs {
 enum Command {
     /// Generate a validated cluster.yaml (headless form of the wizard)
     Init(Box<InitArgs>),
+    /// Diagnose the local environment and cluster prerequisites
+    Doctor {
+        /// Path to cluster.yaml (optional; enables cluster checks)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// List the embedded OS catalog
+    Images {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open an SSH session to a node
+    Ssh {
+        /// Node name (k3s-server-1, k3s-agent-2, ...)
+        #[arg(long)]
+        node: String,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Show VM ownership and cluster state summary
+    Status {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Destroy VMs owned by this cluster
+    Down {
+        /// Also destroy the golden template
+        #[arg(long)]
+        include_template: bool,
+        /// Proceed without a confirmation listing
+        #[arg(long)]
+        yes: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Rolling k3s upgrade to the configured version
+    Upgrade {
+        /// Proceed without confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
     /// Inspect or apply MetalLB/Istio against a live cluster
     Addons {
         #[command(subcommand)]
@@ -202,6 +253,7 @@ enum Command {
 }
 
 mod addons_cmd;
+mod day2;
 mod init;
 mod kubeconfig_cmd;
 mod up;
@@ -280,6 +332,72 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 output: args.output,
             };
             init::run_init(&options, cli.state_dir.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Doctor { config } => {
+            let cluster = match config.or(cli.config).as_deref() {
+                Some(path) => Some(
+                    pvekube_core::from_path(path)
+                        .with_context(|| format!("failed to load {}", path.display()))?,
+                ),
+                None => None,
+            };
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            runtime_block_on(day2::doctor(cluster.as_ref(), &home))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Images { json } => {
+            day2::images_list(json);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Ssh { node, config } => {
+            let cluster_config = load_config_or_fail(config.or(cli.config).as_deref())?;
+            day2::ssh_to_node(&cluster_config, &node)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Status { json, config } => {
+            let cluster_config = load_config_or_fail(config.or(cli.config).as_deref())?;
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            let paths = pvekube_core::ClusterPaths::new(&home, &cluster_config.cluster.name)?;
+            let state = pvekube_core::load_cluster_state(&paths.state)?;
+            day2::status_summary(&cluster_config, &state, json);
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Down {
+            include_template,
+            yes,
+            config,
+        } => {
+            let (cluster_config, _paths, client, _plan) = runtime_block_on(day2::load_context(
+                config.or(cli.config).as_deref(),
+                cli.state_dir.as_deref(),
+            ))?;
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            let paths = pvekube_core::ClusterPaths::new(&home, &cluster_config.cluster.name)?;
+            let state = pvekube_core::load_cluster_state(&paths.state)?;
+            runtime_block_on(day2::down(
+                &cluster_config,
+                &client,
+                &state,
+                include_template,
+                yes,
+            ))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Upgrade { yes, config } => {
+            let (cluster_config, paths, _client, _plan) = runtime_block_on(day2::load_context(
+                config.or(cli.config).as_deref(),
+                cli.state_dir.as_deref(),
+            ))?;
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            let auth = up::build_ssh_auth(&cluster_config)?;
+            runtime_block_on(day2::upgrade(
+                &cluster_config,
+                &paths,
+                &home.join("known_hosts"),
+                auth,
+                yes,
+            ))?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Addons { command } => match command {
