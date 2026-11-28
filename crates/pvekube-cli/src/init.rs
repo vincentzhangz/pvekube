@@ -320,12 +320,7 @@ fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
 /// cloud-init injection has a stable `publicKeyFile` reference.
 fn ssh_section(options: &InitOptions) -> Result<SshSection> {
     let private_path = expand_home(&options.ssh_private_key)?;
-    let loaded = pvekube_ssh::load_private_key(&private_path, None).with_context(|| {
-        format!(
-            "failed to load SSH key {} (passphrase-protected keys need PVEKUBE_SSH_PASSPHRASE)",
-            private_path.display()
-        )
-    })?;
+    let loaded = crate::keyload::load_key_with_env_passphrase(&private_path)?;
 
     let public_path = private_path.with_extension("pub");
     let public_path = if public_path.exists() {

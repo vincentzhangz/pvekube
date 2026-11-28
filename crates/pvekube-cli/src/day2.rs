@@ -718,7 +718,7 @@ async fn connect_to(
     config: &ClusterConfig,
     host: &str,
 ) -> Result<Box<dyn pvekube_ssh::RemoteExec>, anyhow::Error> {
-    let auth = crate::up::build_ssh_auth(config)?;
+    let auth = crate::keyload::load_cluster_key(config).await?;
     let (session, _) = pvekube_ssh::SshSession::connect(pvekube_ssh::ConnectOptions {
         target: pvekube_ssh::SshTarget::new(config.ssh.user.clone(), host.to_owned(), 22),
         auth,
@@ -830,7 +830,7 @@ pub async fn doctor(config: Option<&ClusterConfig>, home: &Path) -> Result<()> {
 
         // SSH key readable + fingerprint matches?
         let key = shellexpand(&config.ssh.private_key_file);
-        match pvekube_ssh::load_private_key(&key, None) {
+        match crate::keyload::load_key_with_env_passphrase(&key) {
             Ok(loaded) => {
                 println!("ok   ssh key {} ({})", key.display(), loaded.fingerprint);
                 if let Some(stored) = &config.ssh.fingerprint
@@ -1064,7 +1064,7 @@ pub async fn images_pull(
     state_dir: Option<&Path>,
     image_file: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let mut run = crate::up::build_template_context(config_path, state_dir, image_file)?;
+    let mut run = crate::up::build_template_context(config_path, state_dir, image_file).await?;
     let context = Arc::clone(&run.context);
     crate::up::run_phases(
         vec![Arc::new(pvekube_k3s::phases::EnsureTemplatePhase {
@@ -1087,7 +1087,7 @@ pub async fn images_rebuild(
     image_file: Option<std::path::PathBuf>,
     yes: bool,
 ) -> Result<()> {
-    let mut run = crate::up::build_template_context(config_path, state_dir, image_file)?;
+    let mut run = crate::up::build_template_context(config_path, state_dir, image_file).await?;
     let recorded: Vec<(String, pvekube_core::TemplateRecord)> = run
         .state
         .templates
@@ -1153,6 +1153,58 @@ pub async fn images_rebuild(
     println!("templates rebuilt");
     Ok(())
 }
+/// `pvekube k9s`: launch k9s against the cluster's stored kubeconfig.
+pub fn launch_k9s(
+    config: &ClusterConfig,
+    state_dir: Option<&Path>,
+    context: Option<&str>,
+) -> Result<()> {
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = ClusterPaths::new(&home, &config.cluster.name)?;
+    if !paths.kubeconfig.exists() {
+        bail!(
+            "no stored kubeconfig at {}; run `pvekube up` or `pvekube kubeconfig --refetch` first",
+            paths.kubeconfig.display()
+        );
+    }
+    let Some(k9s) = which("k9s") else {
+        bail!("k9s is not installed (optional dependency): https://k9scli.io/installation");
+    };
+    let context = context.unwrap_or(&config.cluster.name);
+    let mut command = std::process::Command::new(k9s);
+    command
+        .arg("--kubeconfig")
+        .arg(&paths.kubeconfig)
+        .arg("--context")
+        .arg(context);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // k9s replaces this process; it only returns on failure.
+        let error = command.exec();
+        Err(anyhow::anyhow!("failed to launch k9s: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = command.status().context("failed to launch k9s")?;
+        if status.success() {
+            Ok(())
+        } else {
+            bail!("k9s exited with {status}");
+        }
+    }
+}
+
+/// PATH scan for an optional external binary.
+fn which(binary: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
 /// `pvekube ssh <node>`: launch the system ssh with the cluster key.
 pub fn ssh_to_node(config: &ClusterConfig, node_name: &str) -> Result<()> {
     let plan = pvekube_core::build_plan(config, &Default::default())

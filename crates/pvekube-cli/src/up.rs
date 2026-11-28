@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 
 use pvekube_core::config::ClusterConfig;
@@ -52,7 +51,7 @@ pub async fn run_up(
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     let proxmox = build_proxmox_client(&config)?;
-    let ssh_auth = build_ssh_auth(&config)?;
+    let ssh_auth = crate::keyload::load_cluster_key(&config).await?;
     let known_hosts = pvekube_ssh::KnownHosts::at(home.join("known_hosts"));
 
     let factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
@@ -263,7 +262,7 @@ pub(crate) struct TemplateRun {
 }
 
 /// Wire up a template-only run: validate, lock, plan, and build the clients.
-pub(crate) fn build_template_context(
+pub(crate) async fn build_template_context(
     config_path: &Path,
     state_dir: Option<&Path>,
     image_file: Option<std::path::PathBuf>,
@@ -288,7 +287,7 @@ pub(crate) fn build_template_context(
     let plan = pvekube_core::build_plan(&config, &state.agent_assignments())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     let proxmox = build_proxmox_client(&config)?;
-    let ssh_auth = build_ssh_auth(&config)?;
+    let ssh_auth = crate::keyload::load_cluster_key(&config).await?;
     let known_hosts = pvekube_ssh::KnownHosts::at(home.join("known_hosts"));
     let pve_factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {
         user: config
@@ -367,46 +366,6 @@ fn build_proxmox_client(config: &ClusterConfig) -> Result<ProxmoxClient> {
     Ok(client)
 }
 
-/// Load the cluster's private key (agent fallback) and verify the config
-/// fingerprint still matches the file.
-pub fn build_ssh_auth(config: &ClusterConfig) -> Result<pvekube_ssh::SshAuth> {
-    let expanded = expand_home(&config.ssh.private_key_file)?;
-    if let Some(stored) = &config.ssh.fingerprint {
-        // The fingerprint is checked against the file's public half without
-        // loading secret material twice.
-        let public_path = config
-            .ssh
-            .public_key_file
-            .as_ref()
-            .map(|path| expand_home(path))
-            .transpose()?;
-        if let Some(public_path) = public_path {
-            let public = std::fs::read_to_string(&public_path)
-                .with_context(|| format!("failed to read public key {}", public_path.display()))?;
-            let parsed = pvekube_ssh::public_key_fingerprint(&public)
-                .with_context(|| format!("invalid public key {}", public_path.display()))?;
-            if !pvekube_ssh::fingerprints_match(stored, &parsed) {
-                bail!(
-                    "SSH key fingerprint changed (config: {stored}); update `ssh.fingerprint` in cluster.yaml"
-                );
-            }
-        }
-    }
-
-    let passphrase = std::env::var("PVEKUBE_SSH_PASSPHRASE")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map(SecretString::from);
-    let loaded =
-        pvekube_ssh::load_private_key(&expanded, passphrase.as_ref()).with_context(|| {
-            format!(
-                "failed to load SSH key {} (agent via `useAgent` is not wired for up yet)",
-                expanded.display()
-            )
-        })?;
-    Ok(pvekube_ssh::SshAuth::Key(loaded))
-}
-
 /// The OpenSSH public key line injected into every node's authorized_keys.
 fn ssh_public_key(config: &ClusterConfig) -> Result<String> {
     if let Some(public_path) = &config.ssh.public_key_file {
@@ -422,12 +381,7 @@ fn ssh_public_key(config: &ClusterConfig) -> Result<String> {
         return Ok(first.to_owned());
     }
     let private_path = expand_home(&config.ssh.private_key_file)?;
-    let loaded = pvekube_ssh::load_private_key(&private_path, None).with_context(|| {
-        format!(
-            "failed to derive public key from {}",
-            private_path.display()
-        )
-    })?;
+    let loaded = crate::keyload::load_key_with_env_passphrase(&private_path)?;
     let line = loaded
         .public_key_line()
         .context("failed to encode the public key")?;

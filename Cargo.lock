@@ -3033,6 +3033,8 @@ dependencies = [
  "pvekube-tui",
  "ratatui",
  "reqwest",
+ "rpassword",
+ "russh",
  "secrecy",
  "self-replace",
  "semver",

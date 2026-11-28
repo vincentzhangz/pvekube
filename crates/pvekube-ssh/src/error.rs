@@ -68,3 +68,14 @@ pub enum SshError {
         source: std::io::Error,
     },
 }
+
+impl SshError {
+    /// The key file is encrypted and no usable passphrase was supplied; the
+    /// message comes from [`crate::keys::load_private_key`].
+    pub fn is_passphrase_protected(&self) -> bool {
+        matches!(
+            self,
+            Self::KeyDecode { message, .. } if message.contains("passphrase-protected")
+        )
+    }
+}

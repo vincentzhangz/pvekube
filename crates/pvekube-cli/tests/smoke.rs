@@ -130,3 +130,34 @@ fn new_flags_are_exposed_and_a_bad_server_spec_is_rejected() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unknown key"), "{stderr}");
 }
+
+#[test]
+fn k9s_without_the_binary_points_at_the_install_page() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../pvekube-core/tests/fixtures/cluster.yaml"
+    );
+    let config = std::fs::read_to_string(fixture).expect("fixture config");
+    let name = config
+        .lines()
+        .find_map(|line| line.strip_prefix("  name: "))
+        .expect("cluster name")
+        .trim()
+        .to_owned();
+    let home = tempfile::tempdir().expect("tempdir");
+    let cluster_dir = home.path().join("clusters").join(&name);
+    std::fs::create_dir_all(&cluster_dir).expect("cluster dir");
+    std::fs::write(cluster_dir.join("kubeconfig"), "apiVersion: v1\n").expect("kubeconfig");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pvekube"))
+        .args(["--state-dir"])
+        .arg(home.path())
+        .args(["k9s", "-c", fixture])
+        .env("PATH", "/nonexistent-pvekube-test")
+        .output()
+        .expect("pvekube runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("k9s is not installed"), "{stderr}");
+    assert!(stderr.contains("k9scli.io"), "{stderr}");
+}

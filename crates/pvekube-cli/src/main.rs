@@ -276,6 +276,15 @@ enum Command {
         #[arg(long, short)]
         config: Option<PathBuf>,
     },
+    /// Launch k9s against the cluster's kubeconfig (optional dependency)
+    K9s {
+        /// Context name (defaults to the cluster name)
+        #[arg(long)]
+        context: Option<String>,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
     /// Show VM ownership and cluster state summary
     Status {
         /// Emit machine-readable JSON
@@ -421,6 +430,7 @@ mod bootstrap;
 mod config_cmd;
 mod day2;
 mod init;
+mod keyload;
 mod kubeconfig_cmd;
 mod preview;
 mod release;
@@ -654,6 +664,15 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             day2::ssh_to_node(&cluster_config, &node)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::K9s { context, config } => {
+            let cluster_config = load_config_or_fail(config.or(cli.config).as_deref())?;
+            day2::launch_k9s(
+                &cluster_config,
+                cli.state_dir.as_deref(),
+                context.as_deref(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Status { json, config } => {
             let cluster_config = load_config_or_fail(config.or(cli.config).as_deref())?;
             let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
@@ -724,7 +743,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                     runtime_block_on(day2::load_context(Some(&path), cli.state_dir.as_deref()))?;
                 let mut state = pvekube_core::load_cluster_state(&paths.state)?;
                 let known_hosts = home.join("known_hosts");
-                let auth = up::build_ssh_auth(&cluster_config)?;
+                let auth = runtime_block_on(keyload::load_cluster_key(&cluster_config))?;
                 runtime_block_on(day2::scale_remove_servers(
                     &cluster_config,
                     &client,
@@ -772,7 +791,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 cli.state_dir.as_deref(),
             ))?;
             let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
-            let auth = up::build_ssh_auth(&cluster_config)?;
+            let auth = runtime_block_on(keyload::load_cluster_key(&cluster_config))?;
             runtime_block_on(day2::upgrade(
                 &cluster_config,
                 &paths,
@@ -838,7 +857,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             if print {
                 kubeconfig_cmd::print_kubeconfig(&paths)?;
             } else if refetch {
-                let auth = up::build_ssh_auth(&cluster_config)?;
+                let auth = runtime_block_on(keyload::load_cluster_key(&cluster_config))?;
                 let target = runtime_block_on(kubeconfig_cmd::refetch(
                     &cluster_config,
                     &paths,
