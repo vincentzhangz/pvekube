@@ -27,6 +27,15 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Provision VMs and install k3s (resumable, idempotent)
+    Up {
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+        /// Emit phase log lines as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the CLI version and pinned component versions
     Version {
         /// Emit machine-readable JSON
@@ -61,6 +70,8 @@ enum Command {
         json: bool,
     },
 }
+
+mod up;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -103,6 +114,12 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Plan { config, json } => {
             let path = config.or(cli.config).context("--config is required")?;
             plan(&path, cli.state_dir.as_deref(), json)
+        }
+        Command::Up { config, json } => {
+            let path = config.or(cli.config).context("--config is required")?;
+            let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+            runtime.block_on(up::run_up(&path, cli.state_dir.as_deref(), json))?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }

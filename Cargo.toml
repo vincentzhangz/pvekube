@@ -20,6 +20,7 @@ authors = ["pvekube contributors"]
 [workspace.dependencies]
 pvekube-core = { path = "crates/pvekube-core" }
 pvekube-proxmox = { path = "crates/pvekube-proxmox" }
+pvekube-ssh = { path = "crates/pvekube-ssh" }
 pvekube-k3s = { path = "crates/pvekube-k3s" }
 pvekube-addons = { path = "crates/pvekube-addons" }
 
@@ -59,7 +60,7 @@ sha2 = "0.11.2"
 secrecy = "0.10.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", default-features = false, features = ["sync", "time", "macros", "rt"] }
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time", "macros", "rt", "signal"] }
 tokio-util = { version = "0.7.20", default-features = false, features = ["rt"] }
 webpki-roots = "1.0.12"
 wiremock = "0.6.5"

@@ -14,7 +14,7 @@ use std::path::Path;
 use async_trait::async_trait;
 
 pub use error::SshError;
-pub use keys::{LoadedKey, fingerprints_match, load_private_key};
+pub use keys::{LoadedKey, fingerprints_match, load_private_key, public_key_fingerprint};
 pub use known_hosts::{HostKeyDecision, KnownHosts};
 pub use session::{ConnectOptions, ExecOutput, HostKeyEvent, SshAuth, SshSession, SshTarget};
 
@@ -29,6 +29,9 @@ pub trait RemoteExec: Send + Sync {
 
     /// Read a remote file's bytes.
     async fn read_file(&self, remote_path: &str) -> Result<Vec<u8>, SshError>;
+
+    /// Write bytes to a remote file through the exec channel.
+    async fn write_file(&self, remote_path: &str, contents: &[u8]) -> Result<(), SshError>;
 }
 
 #[cfg(test)]

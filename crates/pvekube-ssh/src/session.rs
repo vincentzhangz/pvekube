@@ -359,6 +359,10 @@ impl crate::RemoteExec for SshSession {
         }
         Ok(output.stdout.into_bytes())
     }
+
+    async fn write_file(&self, remote_path: &str, contents: &[u8]) -> Result<(), SshError> {
+        self.write_bytes(remote_path, contents).await
+    }
 }
 
 impl SshSession {

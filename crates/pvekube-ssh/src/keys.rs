@@ -46,6 +46,31 @@ pub fn load_private_key(
     Ok(loaded_from_private(key))
 }
 
+impl LoadedKey {
+    /// The `ssh-ed25519 AAA... comment` line installed into authorized_keys.
+    pub fn public_key_line(&self) -> Result<String, SshError> {
+        self.public
+            .to_openssh()
+            .map_err(|error| SshError::Agent(error.to_string()))
+    }
+}
+
+/// Fingerprint (`SHA256:...`) of an OpenSSH public key line, for verifying
+/// the stored fingerprint still matches the key file.
+pub fn public_key_fingerprint(open_ssh_line: &str) -> Result<String, SshError> {
+    let line = open_ssh_line.trim();
+    let line = line
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let public = ssh_key::PublicKey::from_openssh(&line).map_err(|error| SshError::KeyDecode {
+        path: std::path::PathBuf::from("<public key>"),
+        message: error.to_string(),
+    })?;
+    Ok(public.fingerprint(HashAlg::Sha256).to_string())
+}
+
 fn loaded_from_private(key: ssh_key::PrivateKey) -> LoadedKey {
     let public = key.public_key().clone();
     let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();

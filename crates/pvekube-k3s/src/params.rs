@@ -174,6 +174,7 @@ pub fn k3s_agent_args(
     _config: &ClusterConfig,
     node: &ResolvedNode,
     server_ip: &str,
+    token: &str,
 ) -> Vec<String> {
     vec![
         "agent".to_owned(),
@@ -181,8 +182,22 @@ pub fn k3s_agent_args(
         node.name.clone(),
         format!("--node-ip={}", node.ip.addr()),
         format!("--server=https://{server_ip}:6443"),
+        format!("--token={token}"),
     ]
 }
+
+/// Server-side check whether a node has joined and is Ready.
+pub fn k3s_node_ready_command(node_name: &str) -> String {
+    format!(
+        "sudo -n k3s kubectl get node {node_name} -o jsonpath='{{.status.conditions[?(@.type==\"Ready\")].status}}'"
+    )
+}
+
+/// Fetch the cluster join token from the first server.
+pub const K3S_TOKEN_COMMAND: &str = "sudo -n cat /var/lib/rancher/k3s/server/token";
+
+/// Marker written after OS prep so re-runs skip it.
+pub const OS_PREP_MARKER: &str = "/var/lib/pvekube/os-prep-complete";
 
 /// Render the k3s systemd unit (k3s' standard shape; installed directly —
 /// no `curl | sh`).
@@ -518,14 +533,15 @@ mod tests {
     }
 
     #[test]
-    fn agent_args_point_at_the_server() {
+    fn agent_args_point_at_the_server_with_token() {
         let config = config();
         let mut node = server_node();
         node.name = "k3s-agent-1".to_owned();
         node.ip = "192.168.10.21/24".parse().expect("ip");
-        let args = k3s_agent_args(&config, &node, "192.168.10.11");
+        let args = k3s_agent_args(&config, &node, "192.168.10.11", "K10abc::server");
         assert!(args.contains(&"agent".to_owned()));
         assert!(args.contains(&"--server=https://192.168.10.11:6443".to_owned()));
+        assert!(args.contains(&"--token=K10abc::server".to_owned()));
     }
 
     #[test]

@@ -16,7 +16,13 @@ anyhow.workspace = true
 clap.workspace = true
 pvekube-addons.workspace = true
 pvekube-core.workspace = true
+pvekube-k3s.workspace = true
+pvekube-proxmox.workspace = true
+pvekube-ssh.workspace = true
+secrecy.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
