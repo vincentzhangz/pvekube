@@ -91,9 +91,20 @@ jobs:
             exit 1
           fi
 
+  dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install dist (version pinned in dist-workspace.toml)
+        run: cargo install cargo-dist --version 0.34.0 --locked
+      - name: Generated release CI is up to date
+        run: dist generate --check
+
   ci-ok:
     if: always()
-    needs: [fmt, clippy, test, schema, musl-build, supply-chain]
+    needs: [fmt, clippy, test, schema, musl-build, supply-chain, dist]
     runs-on: ubuntu-latest
     steps:
       - run: |
