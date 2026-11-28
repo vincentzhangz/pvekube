@@ -2139,7 +2139,16 @@ dependencies = [
 name = "pvekube-addons"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "k8s-openapi",
+ "kube",
  "pvekube-core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2148,6 +2157,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ipnet",
  "pvekube-addons",
  "pvekube-core",
  "pvekube-k3s",
@@ -2155,6 +2165,7 @@ dependencies = [
  "pvekube-ssh",
  "secrecy",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",

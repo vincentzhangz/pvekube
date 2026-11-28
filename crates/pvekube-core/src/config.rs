@@ -155,6 +155,20 @@ impl Distro {
     }
 }
 
+impl std::str::FromStr for Distro {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.to_ascii_lowercase().as_str() {
+            "debian" => Ok(Self::Debian),
+            "ubuntu" => Ok(Self::Ubuntu),
+            "rocky" => Ok(Self::Rocky),
+            "almalinux" => Ok(Self::AlmaLinux),
+            other => Err(format!("unknown distro {other:?}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Arch {
@@ -167,6 +181,18 @@ impl Arch {
         match self {
             Self::Amd64 => "amd64",
             Self::Arm64 => "arm64",
+        }
+    }
+}
+
+impl std::str::FromStr for Arch {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.to_ascii_lowercase().as_str() {
+            "amd64" | "x86_64" => Ok(Self::Amd64),
+            "arm64" | "aarch64" => Ok(Self::Arm64),
+            other => Err(format!("unknown arch {other:?}")),
         }
     }
 }

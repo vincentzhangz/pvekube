@@ -138,12 +138,14 @@ pub fn k3s_download_url(version: &str, arch: pvekube_core::config::Arch) -> Stri
     )
 }
 
-/// Server-arg set for the k3s service. `first_server` controls
-/// `--cluster-init`; SANs include the API VIP when configured.
+/// Server-arg set for the k3s service. The first server passes
+/// `--cluster-init` (embedded etcd seed); joiners pass `--server`/`--token`
+/// against it. SANs include the API VIP when configured.
 pub fn k3s_server_args(
     config: &ClusterConfig,
     node: &ResolvedNode,
     first_server: bool,
+    join: Option<(&str, &str)>,
 ) -> Vec<String> {
     let mut args = vec![
         "server".to_owned(),
@@ -160,6 +162,10 @@ pub fn k3s_server_args(
     if first_server {
         args.push("--cluster-init".to_owned());
     }
+    if let Some((server_ip, token)) = join {
+        args.push(format!("--server=https://{server_ip}:6443"));
+        args.push(format!("--token={token}"));
+    }
     if config.k3s.secrets_encryption {
         args.push("--secrets-encryption".to_owned());
     }
@@ -168,6 +174,58 @@ pub fn k3s_server_args(
     }
     args
 }
+
+/// Static kube-vip pod manifest for the first server's local manifest dir
+/// (k3s applies anything under /var/lib/rancher/k3s/server/manifests).
+/// Leader election keeps exactly one VIP holder among servers.
+pub fn kube_vip_manifest(config: &ClusterConfig, interface: &str) -> String {
+    let Some(vip) = config.network.api_vip else {
+        return String::new();
+    };
+    format!(
+        r#"apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-vip
+  namespace: kube-system
+  annotations:
+    pvekube.io/managed: "true"
+spec:
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  containers:
+  - name: kube-vip
+    image: ghcr.io/kube-vip/kube-vip:{KUBE_VIP_VERSION}
+    imagePullPolicy: IfNotPresent
+    args:
+    - manager
+    env:
+    - name: vip_address
+      value: "{vip}"
+    - name: vip_interface
+      value: "{interface}"
+    - name: vip_leaderelection
+      value: "true"
+    - name: vip_leaseduration
+      value: "15"
+    - name: vip_renewdeadline
+      value: "10"
+    - name: vip_retryperiod
+      value: "2"
+    securityContext:
+      capabilities:
+        add:
+        - NET_ADMIN
+        - NET_RAW
+"#
+    )
+}
+
+/// Pinned kube-vip image tag (PRD section 9.3; refreshed with the catalog).
+pub const KUBE_VIP_VERSION: &str = "v1.3.2";
+
+/// Where the first server's local manifests live.
+pub const K3S_MANIFESTS_DIR: &str = "/var/lib/rancher/k3s/server/manifests";
 
 /// Agent-arg set for the k3s service.
 pub fn k3s_agent_args(
@@ -521,7 +579,7 @@ mod tests {
     fn server_args_include_cluster_init_tls_sans_and_disabled_addons() {
         let config = config();
         let node = server_node();
-        let args = k3s_server_args(&config, &node, true);
+        let args = k3s_server_args(&config, &node, true, None);
         let joined = args.join(" ");
         assert!(args.contains(&"--cluster-init".to_owned()));
         assert!(joined.contains("--tls-san=192.168.10.50"));
@@ -530,6 +588,25 @@ mod tests {
         assert!(joined.contains("--disable=traefik"));
         assert!(joined.contains("--secrets-encryption"));
         assert!(joined.contains("--node-ip=192.168.10.11"));
+        // Joining servers point at the seed instead of cluster-init.
+        let joiner_args = k3s_server_args(&config, &node, false, Some(("192.168.10.11", "K10t")));
+        let joined = joiner_args.join(" ");
+        assert!(!joined.contains("--cluster-init"));
+        assert!(joined.contains("--server=https://192.168.10.11:6443"));
+        assert!(joined.contains("--token=K10t"));
+    }
+
+    #[test]
+    fn kube_vip_manifest_pins_vip_and_image() {
+        let mut config = config();
+        config.network.api_vip = Some(std::net::Ipv4Addr::new(192, 168, 10, 50));
+        let manifest = kube_vip_manifest(&config, "vmbr0");
+        assert!(manifest.contains("image: ghcr.io/kube-vip/kube-vip:v1.3.2"));
+        assert!(manifest.contains("value: \"192.168.10.50\""));
+        assert!(manifest.contains("vip_leaderelection"));
+
+        config.network.api_vip = None;
+        assert!(kube_vip_manifest(&config, "vmbr0").is_empty());
     }
 
     #[test]

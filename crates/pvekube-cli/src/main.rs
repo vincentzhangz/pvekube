@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -26,7 +27,136 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum AddonsCommand {
+    /// Show known addons and their enabled state
+    List,
+    /// Install/upgrade enabled addons into the cluster
+    Apply {
+        /// kubeconfig path (defaults to KUBECONFIG/~/.kube/config)
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+        /// Context name inside the kubeconfig
+        #[arg(long)]
+        context: Option<String>,
+        /// Per-chart and overall wait timeout, in seconds
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+        /// Proceed without a confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Show HelmChart phases for enabled addons
+    Status {
+        /// kubeconfig path (defaults to KUBECONFIG/~/.kube/config)
+        #[arg(long)]
+        kubeconfig: Option<PathBuf>,
+        /// Context name inside the kubeconfig
+        #[arg(long)]
+        context: Option<String>,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+}
+
+/// Arguments for `pvekube init` (headless config generation).
+#[derive(Debug, clap::Args)]
+struct InitArgs {
+    /// Cluster name (DNS label)
+    #[arg(long)]
+    name: String,
+    /// Proxmox API endpoint, e.g. https://pve.example.lan:8006
+    #[arg(long)]
+    endpoint: String,
+    /// API token id, e.g. pvekube@pve!installer
+    #[arg(long, default_value = "pvekube@pve!installer")]
+    token_id: String,
+    /// Environment variable holding the token secret
+    #[arg(long, default_value = "PVE_TOKEN_SECRET")]
+    token_secret_env: String,
+    /// Expected TLS certificate fingerprint (colons optional)
+    #[arg(long)]
+    tls_fingerprint: Option<String>,
+    /// Proxmox storage for VM disks
+    #[arg(long, default_value = "local-lvm")]
+    storage: String,
+    /// Proxmox network bridge
+    #[arg(long, default_value = "vmbr0")]
+    bridge: String,
+    /// Comma-separated Proxmox host names
+    #[arg(long, value_delimiter = ',')]
+    pve_nodes: Vec<String>,
+    /// Guest OS distro
+    #[arg(long, default_value = "debian")]
+    os: String,
+    /// Guest OS version (must exist in the catalog)
+    #[arg(long, default_value = "12")]
+    os_version: String,
+    /// Guest architecture
+    #[arg(long, default_value = "amd64")]
+    arch: String,
+    /// VMID for the golden template
+    #[arg(long, default_value_t = 9000)]
+    template_vmid: u32,
+    /// LAN CIDR the nodes live in
+    #[arg(long, default_value = "192.168.10.0/24")]
+    cidr: String,
+    /// LAN gateway
+    #[arg(long, default_value = "192.168.10.1")]
+    gateway: std::net::Ipv4Addr,
+    /// Comma-separated DNS servers for the nodes
+    #[arg(long, value_delimiter = ',')]
+    dns: Vec<std::net::Ipv4Addr>,
+    /// API virtual IP (optional; enables kube-vip)
+    #[arg(long)]
+    api_vip: Option<std::net::Ipv4Addr>,
+    /// k3s server count (1 or 3)
+    #[arg(long, default_value_t = 1)]
+    servers: u32,
+    /// k3s agent count
+    #[arg(long, default_value_t = 2)]
+    agents: u32,
+    /// Path to the cluster SSH private key
+    #[arg(long, default_value = "~/.ssh/id_ed25519")]
+    ssh_key: PathBuf,
+    /// Where to write cluster.yaml (default: the cluster state dir)
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
 enum Command {
+    /// Generate a validated cluster.yaml (headless form of the wizard)
+    Init(Box<InitArgs>),
+    /// Inspect or apply MetalLB/Istio against a live cluster
+    Addons {
+        #[command(subcommand)]
+        command: AddonsCommand,
+    },
+    /// Fetch, print, or merge the admin kubeconfig
+    Kubeconfig {
+        /// Print the stored kubeconfig to stdout
+        #[arg(long)]
+        print: bool,
+        /// Re-fetch from the first server over SSH
+        #[arg(long)]
+        refetch: bool,
+        /// Merge into KUBECONFIG/~/.kube/config (requires kubectl)
+        #[arg(long)]
+        merge: bool,
+        /// Switch the current context after merging
+        #[arg(long)]
+        set_context: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
     /// Provision VMs and install k3s (resumable, idempotent)
     Up {
         /// Path to cluster.yaml (overrides --config)
@@ -71,6 +201,9 @@ enum Command {
     },
 }
 
+mod addons_cmd;
+mod init;
+mod kubeconfig_cmd;
 mod up;
 
 fn main() -> ExitCode {
@@ -115,6 +248,116 @@ fn run(cli: Cli) -> Result<ExitCode> {
             let path = config.or(cli.config).context("--config is required")?;
             plan(&path, cli.state_dir.as_deref(), json)
         }
+        Command::Init(args) => {
+            let options = init::InitOptions {
+                cluster_name: args.name,
+                endpoint: args.endpoint,
+                token_id: args.token_id,
+                token_secret_env: args.token_secret_env,
+                tls_fingerprint: args.tls_fingerprint,
+                storage: args.storage,
+                bridge: args.bridge,
+                proxmox_nodes: args.pve_nodes,
+                distro: args
+                    .os
+                    .parse()
+                    .map_err(|error: String| anyhow::anyhow!(error))
+                    .context("unknown distro (debian|ubuntu|rocky|almalinux)")?,
+                os_version: args.os_version,
+                arch: args
+                    .arch
+                    .parse()
+                    .map_err(|error: String| anyhow::anyhow!(error))
+                    .context("unknown arch (amd64|arm64)")?,
+                template_vmid: args.template_vmid,
+                cidr: args.cidr,
+                gateway: args.gateway,
+                dns: args.dns,
+                api_vip: args.api_vip,
+                server_count: args.servers,
+                agent_count: args.agents,
+                ssh_private_key: args.ssh_key,
+                output: args.output,
+            };
+            init::run_init(&options, cli.state_dir.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Addons { command } => match command {
+            AddonsCommand::List => {
+                let config = load_config_or_fail(cli.config.as_deref())?;
+                addons_cmd::list(&config);
+                Ok(ExitCode::SUCCESS)
+            }
+            AddonsCommand::Apply {
+                kubeconfig,
+                context,
+                timeout,
+                yes,
+                config,
+            } => {
+                let config = load_config_or_fail(config.or(cli.config).as_deref())?;
+                let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+                runtime.block_on(addons_cmd::apply(
+                    &config,
+                    kubeconfig.as_deref(),
+                    context.as_deref(),
+                    Duration::from_secs(timeout),
+                    yes,
+                ))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            AddonsCommand::Status {
+                kubeconfig,
+                context,
+                json,
+                config,
+            } => {
+                let config = load_config_or_fail(config.or(cli.config).as_deref())?;
+                let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+                runtime.block_on(addons_cmd::status(
+                    &config,
+                    kubeconfig.as_deref(),
+                    context.as_deref(),
+                    json,
+                ))?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Kubeconfig {
+            print,
+            refetch,
+            merge,
+            set_context,
+            config,
+        } => {
+            let path = config.or(cli.config).context("--config is required")?;
+            let cluster_config = load_config_or_fail(Some(&path))?;
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            let paths = pvekube_core::ClusterPaths::new(&home, &cluster_config.cluster.name)?;
+            if print {
+                kubeconfig_cmd::print_kubeconfig(&paths)?;
+            } else if refetch {
+                let auth = up::build_ssh_auth(&cluster_config)?;
+                let target = runtime_block_on(kubeconfig_cmd::refetch(
+                    &cluster_config,
+                    &paths,
+                    &home.join("known_hosts"),
+                    auth,
+                ))?;
+                println!("kubeconfig written to {}", target.display());
+            } else if merge {
+                let target = kubeconfig_cmd::merge(
+                    &cluster_config.cluster.name,
+                    &paths.kubeconfig,
+                    None,
+                    set_context,
+                )?;
+                println!("merged into {}", target.display());
+            } else {
+                kubeconfig_cmd::print_kubeconfig(&paths)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Up { config, json } => {
             let path = config.or(cli.config).context("--config is required")?;
             let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
@@ -122,6 +365,24 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn runtime_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime")
+        .block_on(future)
+}
+
+fn load_config_or_fail(path: Option<&std::path::Path>) -> Result<pvekube_core::ClusterConfig> {
+    let path = path.context("--config is required")?;
+    let config = pvekube_core::from_path(path)
+        .with_context(|| format!("failed to load {}", path.display()))?;
+    let report = pvekube_core::validate(&config);
+    if !report.is_ok() {
+        eprintln!("{report}");
+        anyhow::bail!("config has validation errors");
+    }
+    Ok(config)
 }
 
 fn validate(path: &std::path::Path, json_output: bool, strict: bool) -> Result<ExitCode> {
@@ -230,7 +491,7 @@ fn plan(
 fn print_version(json_output: bool) {
     let version = env!("CARGO_PKG_VERSION");
     let commit = commit();
-    let defaults = pvekube_addons::defaults();
+    let defaults = pvekube_addons::AddonVersions::defaults();
 
     if json_output {
         println!(

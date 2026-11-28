@@ -573,6 +573,7 @@ impl Phase for InstallK3sPhase {
             params::k3s_checksum_asset(arch)
         );
         let asset = params::k3s_asset_name(arch);
+        let first = self.ctx.first_server().clone();
 
         for (index, server) in self.ctx.plan.servers.iter().enumerate() {
             let session = self.factory.connect(server).await.map_err(retry)?;
@@ -586,15 +587,41 @@ impl Phase for InstallK3sPhase {
             )
             .await?;
 
+            let join = if index == 0 {
+                None
+            } else {
+                // Seed must be up before additional servers join etcd.
+                let token = fetch_join_token(&first, self.factory.as_ref()).await?;
+                Some((first.ip.addr().to_string(), token))
+            };
             let unit = params::k3s_service_unit(&params::k3s_server_args(
                 &self.ctx.config,
                 server,
                 index == 0,
+                join.as_ref()
+                    .map(|(ip, token)| (ip.as_str(), token.as_str())),
             ));
             session
                 .write_file("/etc/systemd/system/k3s.service", unit.as_bytes())
                 .await
                 .map_err(retry)?;
+
+            // kube-vip lives on the seed server only.
+            if index == 0 && self.ctx.config.network.api_vip.is_some() {
+                let manifest =
+                    params::kube_vip_manifest(&self.ctx.config, &self.ctx.config.proxmox.bridge);
+                let path = format!("{}/kube-vip.yaml", params::K3S_MANIFESTS_DIR);
+                run_commands(
+                    session.as_ref(),
+                    &[format!("sudo -n mkdir -p {}", params::K3S_MANIFESTS_DIR)],
+                )
+                .await?;
+                session
+                    .write_file(&path, manifest.as_bytes())
+                    .await
+                    .map_err(retry)?;
+            }
+
             run_commands(
                 session.as_ref(),
                 &[
@@ -608,9 +635,12 @@ impl Phase for InstallK3sPhase {
     }
 
     async fn verify(&self) -> Result<(), PhaseError> {
-        let server = self.ctx.first_server();
-        let session = self.factory.connect(server).await.map_err(retry)?;
-        wait_node_ready(session.as_ref(), &server.name, self.ctx.node_timeout).await
+        let seed = self.ctx.first_server();
+        let session = self.factory.connect(seed).await.map_err(retry)?;
+        for server in &self.ctx.plan.servers {
+            wait_node_ready(session.as_ref(), &server.name, self.ctx.node_timeout).await?;
+        }
+        Ok(())
     }
 }
 
@@ -623,25 +653,7 @@ pub struct JoinAgentsPhase {
 
 impl JoinAgentsPhase {
     async fn join_token(&self) -> Result<String, PhaseError> {
-        let server = self.ctx.first_server();
-        let session = self.factory.connect(server).await.map_err(retry)?;
-        let output = session
-            .exec(params::K3S_TOKEN_COMMAND)
-            .await
-            .map_err(retry)?;
-        if !output.success() {
-            return Err(PhaseError::Retryable(format!(
-                "could not read the join token: {}",
-                output.stderr
-            )));
-        }
-        let token = output.stdout.trim().to_owned();
-        if token.is_empty() {
-            return Err(PhaseError::Retryable(
-                "join token file is empty; is the server running?".to_owned(),
-            ));
-        }
-        Ok(token)
+        fetch_join_token(self.ctx.first_server(), self.factory.as_ref()).await
     }
 
     async fn all_agents_ready(&self) -> Result<bool, PhaseError> {
@@ -815,6 +827,31 @@ impl Phase for KubeconfigPhase {
         }
         Ok(())
     }
+}
+
+/// Read the cluster join token from the seed server.
+async fn fetch_join_token(
+    server: &ResolvedNode,
+    factory: &dyn SshSessionFactory,
+) -> Result<String, PhaseError> {
+    let session = factory.connect(server).await.map_err(retry)?;
+    let output = session
+        .exec(params::K3S_TOKEN_COMMAND)
+        .await
+        .map_err(retry)?;
+    if !output.success() {
+        return Err(PhaseError::Retryable(format!(
+            "could not read the join token: {}",
+            output.stderr
+        )));
+    }
+    let token = output.stdout.trim().to_owned();
+    if token.is_empty() {
+        return Err(PhaseError::Retryable(
+            "join token file is empty; is the server running?".to_owned(),
+        ));
+    }
+    Ok(token)
 }
 
 async fn wait_node_ready(

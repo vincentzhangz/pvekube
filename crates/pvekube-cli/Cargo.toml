@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ipnet.workspace = true
 pvekube-addons.workspace = true
 pvekube-core.workspace = true
 pvekube-k3s.workspace = true
@@ -28,5 +29,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 pvekube-k3s.workspace = true
+tempfile.workspace = true
 pvekube-proxmox.workspace = true
 secrecy.workspace = true

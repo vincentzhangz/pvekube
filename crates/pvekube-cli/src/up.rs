@@ -181,7 +181,7 @@ fn resolve_token_secret(secret: &SecretRef) -> Result<SecretString> {
 
 /// Load the cluster's private key (agent fallback) and verify the config
 /// fingerprint still matches the file.
-fn build_ssh_auth(config: &ClusterConfig) -> Result<pvekube_ssh::SshAuth> {
+pub fn build_ssh_auth(config: &ClusterConfig) -> Result<pvekube_ssh::SshAuth> {
     let expanded = expand_home(&config.ssh.private_key_file)?;
     if let Some(stored) = &config.ssh.fingerprint {
         // The fingerprint is checked against the file's public half without
