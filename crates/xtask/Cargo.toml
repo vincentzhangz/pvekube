@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-minisign = "0.10.0"
+minisign.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true

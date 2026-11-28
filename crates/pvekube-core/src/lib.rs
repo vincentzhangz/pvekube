@@ -5,6 +5,7 @@ pub mod cluster_state;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod global_config;
 pub mod phase;
 pub mod plan;
 pub mod schema;
@@ -18,6 +19,10 @@ pub use cluster_state::{
 pub use config::{API_VERSION, ClusterConfig, SCHEMA_VERSION};
 pub use error::{ConfigError, from_path, from_yaml_str};
 pub use events::{EventBus, PhaseEvent, PhaseId, PhaseOutcome};
+pub use global_config::{
+    DEFAULT_API_URL, DEFAULT_SOURCE, GLOBAL_SCHEMA_VERSION, GlobalConfig, UpdateSection,
+    load_global_config,
+};
 pub use phase::{Phase, PhaseError, PhaseRunner, RetryPolicy, RunError};
 pub use plan::{ClusterPlan, NodeRole, PlanError, ResolvedNode, build_plan};
 pub use schema::{json_schema, json_schema_pretty};

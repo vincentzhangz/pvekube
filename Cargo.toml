@@ -27,6 +27,11 @@ pvekube-k3s = { path = "crates/pvekube-k3s" }
 pvekube-addons = { path = "crates/pvekube-addons" }
 
 anyhow = "1.0.105"
+flate2 = "1.1.11"
+minisign = "0.10.0"
+minisign-verify = "0.3.0"
+self-replace = "1.5.1"
+tar = "0.4.46"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 async-trait = "0.1.92"
 clap = { version = "4.6.10", features = ["derive", "env"] }

@@ -60,6 +60,27 @@ enum ConfigCommand {
 enum SelfCommand {
     /// Compare the running version against GitHub releases
     Check,
+    /// Download, verify, and install a release over the running binary
+    Update {
+        /// Install exactly this version (and allow a downgrade)
+        #[arg(long)]
+        version: Option<String>,
+        /// Release channel: stable (default) or beta
+        #[arg(long, default_value = "stable")]
+        channel: String,
+        /// Proceed without a confirmation prompt
+        #[arg(long)]
+        yes: bool,
+        /// Override the run-lock and package-manager refusals
+        #[arg(long)]
+        force: bool,
+    },
+    /// Restore the newest backup written by `self update`
+    Rollback {
+        /// Proceed without a confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -333,13 +354,19 @@ mod day2;
 mod init;
 mod kubeconfig_cmd;
 mod preview;
+mod release;
 mod self_cmd;
 mod up;
+mod update_check;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.log_level.as_deref());
-    match run(cli) {
+    let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+    let global = pvekube_core::load_global_config(&home);
+    // Detached: the notice (if any) prints on stderr from the thread.
+    let _update_check = update_check::spawn(&home, &global, command_emits_json(&cli.command));
+    match run(cli, &global) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error:#}");
@@ -348,7 +375,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode> {
+/// Commands whose stdout must stay machine-readable.
+fn command_emits_json(command: &Command) -> bool {
+    match command {
+        Command::Version { json }
+        | Command::Validate { json, .. }
+        | Command::Plan { json, .. }
+        | Command::Up { json, .. }
+        | Command::Status { json, .. }
+        | Command::Images { json } => *json,
+        Command::Addons { command } => matches!(command, AddonsCommand::Status { json: true, .. }),
+        _ => false,
+    }
+}
+
+fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
     match cli.command {
         Command::Version { json } => {
             print_version(json);
@@ -454,12 +495,37 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
-        Command::SelfCheck { command } => match command {
-            SelfCommand::Check => {
-                runtime_block_on(self_cmd::check())?;
-                Ok(ExitCode::SUCCESS)
+        Command::SelfCheck { command } => {
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            match command {
+                SelfCommand::Check => {
+                    runtime_block_on(self_cmd::check(global))?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                SelfCommand::Update {
+                    version,
+                    channel,
+                    yes,
+                    force,
+                } => {
+                    runtime_block_on(self_cmd::update(
+                        &home,
+                        global,
+                        self_cmd::UpdateOptions {
+                            version,
+                            channel,
+                            yes,
+                            force,
+                        },
+                    ))?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                SelfCommand::Rollback { yes } => {
+                    runtime_block_on(self_cmd::rollback(&home, yes))?;
+                    Ok(ExitCode::SUCCESS)
+                }
             }
-        },
+        }
         Command::Doctor { config } => {
             let cluster = match config.or(cli.config).as_deref() {
                 Some(path) => Some(
