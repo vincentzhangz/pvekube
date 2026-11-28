@@ -2,24 +2,37 @@
 
 Provision Proxmox VMs, install k3s, and configure MetalLB + Istio from one Rust binary.
 
-Status: pre-alpha. The workspace, config schema, validator, and CLI skeleton are
-in place; the Proxmox, SSH, k3s, and addon implementations are next.
+Status: alpha. All commands are implemented and unit-tested; the pipeline
+(Template → VMs → SSH → OS prep → k3s → kubeconfig) is exercised against
+mocks and needs a lab run against a real Proxmox host before 1.0.
 
 ## What works today
 
 ```sh
-cargo run -p pvekube-cli -- version
-cargo run -p pvekube-cli -- schema > schema/cluster.schema.json
-cargo run -p pvekube-cli -- validate --config crates/pvekube-core/tests/fixtures/cluster.yaml
+pvekube init --name lab --endpoint https://pve:8006 --pve-nodes pve1,pve2,pve3
+pvekube validate -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube plan -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube up -c ~/.pvekube/clusters/lab/cluster.yaml          # TUI on a TTY, plain logs otherwise
+pvekube status -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube kubeconfig print
+pvekube addons list                                          # then apply/status against the live cluster
+pvekube images list
+pvekube scale --add 2
+pvekube upgrade --yes
+pvekube down --yes
+pvekube doctor
+pvekube config history | diff --snapshot 0 | rollback --snapshot 0 | migrate
+pvekube self check
+pvekube ssh --node k3s-server-1
 ```
 
-`validate` is offline and deterministic: strict config parsing, CIDR/IP overlap
-checks, node and VIP reservations, MetalLB pool checks, and the embedded
-k3s/Istio/MetalLB compatibility matrix. Environment checks (SSH key access,
-Proxmox reachability) will live in `doctor`.
-
-Not implemented yet: `init`, `up`, `down`, `status`, `plan`, `kubeconfig`,
-`ssh`, the TUI, and the addon installers.
+Highlights: strict config schema v1 with content-hash stamping and history
+snapshots; offline validator (CIDR overlaps, compatibility matrix, catalog);
+mockable Proxmox API client with TLS fingerprint pinning and bootstrap ticket
+login; russh transport with TOFU host keys; phase runner with retries,
+timeouts, cancellation, and resume; MetalLB/Istio via pinned HelmChart CRs
+applied with server-side apply and webhook retries; HA servers joining an
+embedded-etcd seed plus kube-vip; signed-artifact-ready self check.
 
 ## Layout
 
