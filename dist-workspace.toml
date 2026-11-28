@@ -6,6 +6,7 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 ci = "github"
 installers = ["shell"]
+packages = ["pvekube-cli"]
 targets = [
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",

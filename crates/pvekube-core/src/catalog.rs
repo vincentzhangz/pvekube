@@ -10,9 +10,10 @@ use semver::Version;
 
 use crate::config::{Arch, Distro};
 
-pub const DEFAULT_K3S_VERSION: &str = "v1.37.2+k3s1";
-pub const DEFAULT_METALLB_VERSION: &str = "v0.16.2";
-pub const DEFAULT_ISTIO_VERSION: &str = "1.32.0";
+// `OS_CATALOG` and the `DEFAULT_*` pins are generated at build time from
+// `assets/catalog/*.yaml` (see `build.rs`); the runtime types below stay
+// hand-written.
+include!(concat!(env!("OUT_DIR"), "/catalog_gen.rs"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportStatus {
@@ -60,100 +61,6 @@ pub struct OsImage {
     pub amd64: Option<CloudImage>,
     pub arm64: Option<CloudImage>,
 }
-
-pub const OS_CATALOG: &[OsImage] = &[
-    OsImage {
-        distro: Distro::Debian,
-        version: "11",
-        status: SupportStatus::Eol,
-        amd64: None,
-        arm64: None,
-    },
-    OsImage {
-        distro: Distro::Debian,
-        version: "12",
-        status: SupportStatus::Supported,
-        amd64: Some(CloudImage {
-            url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2",
-            algorithm: ChecksumAlgorithm::Sha512,
-            checksum: "d597a8b422a0fa7f7cf1a0477d23be7f7514f32e57ccb8d0c69156e1be4a7e1712fb64aee6298520d70aa573b801d0cfe3392ab5de39829728760c0cf99ef4ec",
-        }),
-        arm64: Some(CloudImage {
-            url: "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-arm64.qcow2",
-            algorithm: ChecksumAlgorithm::Sha512,
-            checksum: "1e8651e41b5cd07cd0f9ee63aa72dffe28afe8f2f197f0b340576f43df8f10c4bf8352d3f8630e9a99b225802f2c2fdb25ac17e7182310a4a181fa4a7880c889",
-        }),
-    },
-    OsImage {
-        distro: Distro::Debian,
-        version: "13",
-        status: SupportStatus::Supported,
-        amd64: Some(CloudImage {
-            url: "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2",
-            algorithm: ChecksumAlgorithm::Sha512,
-            checksum: "562a4614952657a6ab8a89cda56eaf1bc85c8dfea51155184267bb6b6361eff215baf6afa2f8c2c8c2bad328ac6c30eead80664286ef4c8538368aeb7f87104f",
-        }),
-        arm64: Some(CloudImage {
-            url: "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-arm64.qcow2",
-            algorithm: ChecksumAlgorithm::Sha512,
-            checksum: "bf83391b5a7b0c6bb33312befe7b092286b719544dd25d62f4acda627841ad192ab252c32d4e756419c276f8ec6e72dae53c917234475bcc687fc7d6fa919e99",
-        }),
-    },
-    OsImage {
-        distro: Distro::Ubuntu,
-        version: "20.04",
-        status: SupportStatus::Eol,
-        amd64: None,
-        arm64: None,
-    },
-    OsImage {
-        distro: Distro::Ubuntu,
-        version: "22.04",
-        status: SupportStatus::Supported,
-        amd64: Some(CloudImage {
-            url: "https://cloud-images.ubuntu.com/releases/22.04/release/ubuntu-22.04-server-cloudimg-amd64.img",
-            algorithm: ChecksumAlgorithm::Sha256,
-            checksum: "77d19e53656f87c95f1f6c6be59c789083b3f77fa08f9d88011ee04085c61f87",
-        }),
-        arm64: Some(CloudImage {
-            url: "https://cloud-images.ubuntu.com/releases/22.04/release/ubuntu-22.04-server-cloudimg-arm64.img",
-            algorithm: ChecksumAlgorithm::Sha256,
-            checksum: "e429865ad84a083a84fdbd51bf6fd6e4174bbb1610ba0d72ca01014c656d45bc",
-        }),
-    },
-    OsImage {
-        distro: Distro::Ubuntu,
-        version: "24.04",
-        status: SupportStatus::Supported,
-        amd64: Some(CloudImage {
-            url: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img",
-            algorithm: ChecksumAlgorithm::Sha256,
-            checksum: "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94",
-        }),
-        arm64: Some(CloudImage {
-            url: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img",
-            algorithm: ChecksumAlgorithm::Sha256,
-            checksum: "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
-        }),
-    },
-    // RHEL-family entries are accepted by config but experimental: the
-    // catalog-driven prep step (SELinux, dnf, firewalld) is not exercised
-    // by tests yet, and validate warns until it is.
-    OsImage {
-        distro: Distro::Rocky,
-        version: "9",
-        status: SupportStatus::Experimental,
-        amd64: None,
-        arm64: None,
-    },
-    OsImage {
-        distro: Distro::AlmaLinux,
-        version: "9",
-        status: SupportStatus::Experimental,
-        amd64: None,
-        arm64: None,
-    },
-];
 
 pub fn os_image(distro: &Distro, version: &str) -> Option<&'static OsImage> {
     OS_CATALOG

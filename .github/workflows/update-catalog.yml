@@ -12,12 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Refresh catalog data (k3s/Istio/MetalLB/kube-vip/OS images)
-        run: |
-          set -e
-          curl -sSL https://api.github.com/repos/k3s-io/k3s/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -1 > /tmp/k3s.txt || true
-          # The full updater ships as an xtask in a follow-up; this job opens
-          # a PR when the file changes so a human reviews version bumps.
-          echo "latest k3s: $(cat /tmp/k3s.txt)"
+        run: cargo run -p xtask -- update-catalog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Open PR if changed
         uses: peter-evans/create-pull-request@v6
         with:

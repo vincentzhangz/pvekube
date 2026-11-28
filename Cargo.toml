@@ -8,6 +8,7 @@ members = [
     "crates/pvekube-addons",
     "crates/pvekube-tui",
     "crates/pvekube-cli",
+    "crates/xtask",
 ]
 
 [workspace.package]

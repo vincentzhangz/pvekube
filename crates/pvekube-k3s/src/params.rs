@@ -222,7 +222,7 @@ spec:
 }
 
 /// Pinned kube-vip image tag (PRD section 9.3; refreshed with the catalog).
-pub const KUBE_VIP_VERSION: &str = "v1.3.2";
+pub const KUBE_VIP_VERSION: &str = pvekube_core::catalog::DEFAULT_KUBE_VIP_VERSION;
 
 /// Where the first server's local manifests live.
 pub const K3S_MANIFESTS_DIR: &str = "/var/lib/rancher/k3s/server/manifests";
