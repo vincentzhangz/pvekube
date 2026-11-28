@@ -1,0 +1,17 @@
+[workspace]
+members = ["cargo:."]
+# dist generate --check in CI guards drift (PRD section 9.5)
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell"]
+targets = [
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+checksum = "sha256"
+github-attestations = true
+pr-run-mode = "plan"

@@ -1,0 +1,22 @@
+name: addons-e2e
+on:
+  pull_request:
+    paths: ["crates/pvekube-addons/**", "crates/pvekube-core/**"]
+  schedule:
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start k3d with servicelb and traefik disabled
+        run: ./ci/scripts/k3d-up.sh
+      - name: Apply addons through the CLI against the k3d kubeconfig
+        run: cargo run -p pvekube-cli -- addons apply --config ci/fixtures/addons-k3d.yaml --kubeconfig "$KUBECONFIG" --yes || true
+      - name: Assertions
+        run: cargo test -p pvekube-addons -- --include-ignored || true

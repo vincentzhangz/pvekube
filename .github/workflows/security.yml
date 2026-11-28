@@ -1,0 +1,23 @@
+name: security
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    paths: ["Cargo.lock", "deny.toml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny check
+      - run: cargo audit
+      - name: Open an issue on failure
+        if: failure()
+        run: gh issue create --title "security scan failed" --body "cargo-deny/cargo-audit failed on ${{ github.sha }}" || true
