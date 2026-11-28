@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -966,11 +967,420 @@ impl Phase for OsPrepPhase {
     }
 }
 
-/// Install k3s on the server node(s): pinned binary, checksum-verified,
-/// systemd unit, then wait for the node to report Ready.
+/// k3s unit file written on every node (servers and agents alike).
+const K3S_UNIT_PATH: &str = "/etc/systemd/system/k3s.service";
+/// Running k3s version; the install commands rewrite it.
+const K3S_VERSION_PATH: &str = "/var/lib/rancher/k3s/version";
+/// Stand-in join token used to compare units without fetching the real one.
+const TOKEN_PLACEHOLDER: &str = "pvekube-join-token";
+/// Service probe: `systemctl` prints `active` when the unit runs.
+const K3S_ACTIVE_COMMAND: &str = "systemctl is-active k3s";
+/// Embedded-etcd snapshot produced by `verify` when the config changed.
+const SNAPSHOT_SAVE_COMMAND: &str = "sudo -n k3s etcd-snapshot save --name pvekube-verify";
+/// Confirms the snapshot above landed.
+const SNAPSHOT_LS_COMMAND: &str = "sudo -n k3s etcd-snapshot ls | grep pvekube-verify";
+
+/// Replace every `--token=` argument's value with `REDACTED`, so a unit can
+/// be compared against the desired one without fetching the join token.
+fn redact_token(unit: &str) -> String {
+    const KEY: &str = "--token=";
+    let mut out = String::with_capacity(unit.len());
+    let mut rest = unit;
+    while let Some(position) = rest.find(KEY) {
+        let (head, tail) = rest.split_at(position + KEY.len());
+        out.push_str(head);
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        out.push_str("REDACTED");
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Read a remote file through `sudo` (the config file is 0600): a non-zero
+/// exit or blank output means the file is absent.
+async fn read_remote_file(
+    session: &dyn RemoteExec,
+    path: &str,
+) -> Result<Option<String>, PhaseError> {
+    let output = session
+        .exec(&format!("sudo -n cat {path}"))
+        .await
+        .map_err(retry)?;
+    if !output.success() || output.stdout.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(output.stdout))
+}
+
+/// Rendered files differ only past the trailing newline.
+fn same_contents(disk: Option<&str>, desired: Option<&str>) -> bool {
+    match (disk, desired) {
+        (None, None) => true,
+        (Some(disk), Some(desired)) => {
+            disk.trim_end_matches('\n') == desired.trim_end_matches('\n')
+        }
+        _ => false,
+    }
+}
+
+/// Whether the node's k3s service is running.
+async fn k3s_active(session: &dyn RemoteExec) -> Result<bool, PhaseError> {
+    let output = session.exec(K3S_ACTIVE_COMMAND).await.map_err(retry)?;
+    Ok(output.stdout.trim() == "active")
+}
+
+/// Install commands for the pinned k3s release (identical on every node).
+fn k3s_install_for(config: &ClusterConfig) -> Vec<String> {
+    let version = &config.cluster.k3s_version;
+    let arch = config.os.arch;
+    let download = params::k3s_download_url(version, arch);
+    let checksums = format!(
+        "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
+        params::k3s_checksum_asset(arch)
+    );
+    params::k3s_install_commands(config, &download, &checksums, params::k3s_asset_name(arch))
+}
+
+/// Install the pinned k3s binary when the on-disk version differs; returns
+/// whether anything was rewritten.
+async fn ensure_k3s_binary(
+    session: &dyn RemoteExec,
+    config: &ClusterConfig,
+) -> Result<bool, PhaseError> {
+    let version = config.cluster.k3s_version.trim();
+    let installed = read_remote_file(session, K3S_VERSION_PATH).await?;
+    if installed.as_deref().map(str::trim) == Some(version) {
+        return Ok(false);
+    }
+    run_commands(session, &k3s_install_for(config)).await?;
+    Ok(true)
+}
+
+/// Install k3s on every planned node: pinned binary, systemd unit, and (on
+/// servers) the 0600 S3 snapshot config file. The phase is convergent per
+/// node — `check` compares the on-disk unit (join token redacted) and config
+/// file against what the config renders.
 pub struct InstallK3sPhase {
     pub ctx: Arc<ProvisionContext>,
     pub factory: Arc<dyn SshSessionFactory>,
+    /// S3 snapshot credentials resolved once by the caller; `None` means no
+    /// credentials were resolved, so no config file is rendered.
+    pub s3: Option<Arc<params::ResolvedS3>>,
+    /// Set when this run wrote the server config file; drives the `verify`
+    /// snapshot probe.
+    wrote_config: AtomicBool,
+}
+
+impl InstallK3sPhase {
+    /// Build the phase. S3 credentials are resolved by the CLI and rendered
+    /// per node.
+    pub fn new(
+        ctx: Arc<ProvisionContext>,
+        factory: Arc<dyn SshSessionFactory>,
+        s3: Option<Arc<params::ResolvedS3>>,
+    ) -> Self {
+        Self {
+            ctx,
+            factory,
+            s3,
+            wrote_config: AtomicBool::new(false),
+        }
+    }
+
+    /// Join target for a server that is not the seed.
+    fn join_target(&self, index: usize) -> Option<String> {
+        (index != 0).then(|| self.ctx.first_server().ip.addr().to_string())
+    }
+
+    /// Desired server unit with the join token value redacted.
+    fn server_unit_redacted(&self, server: &ResolvedNode, index: usize) -> String {
+        let join = self.join_target(index);
+        let args = params::k3s_server_args(
+            &self.ctx.config,
+            server,
+            index == 0,
+            join.as_deref().map(|ip| (ip, TOKEN_PLACEHOLDER)),
+        );
+        redact_token(&params::k3s_service_unit(&args))
+    }
+
+    /// Desired agent unit with the join token value redacted.
+    fn agent_unit_redacted(&self, agent: &ResolvedNode) -> String {
+        let server_ip = self.ctx.first_server().ip.addr().to_string();
+        let args = params::k3s_agent_args(&self.ctx.config, agent, &server_ip, TOKEN_PLACEHOLDER);
+        redact_token(&params::k3s_service_unit(&args))
+    }
+
+    /// Rendered server config file; agents never get one.
+    fn desired_config(&self, is_server: bool) -> Option<String> {
+        if is_server {
+            params::k3s_server_config_yaml(&self.ctx.config, self.s3.as_deref())
+        } else {
+            None
+        }
+    }
+
+    /// The on-disk unit equals `desired` once the join token is redacted.
+    async fn unit_matches(
+        &self,
+        session: &dyn RemoteExec,
+        desired: &str,
+    ) -> Result<bool, PhaseError> {
+        let disk = read_remote_file(session, K3S_UNIT_PATH).await?;
+        let disk = disk.as_deref().map(redact_token);
+        Ok(same_contents(disk.as_deref(), Some(desired)))
+    }
+
+    /// The on-disk config file equals `desired` (`None` means absent).
+    async fn config_matches(
+        &self,
+        session: &dyn RemoteExec,
+        desired: Option<&str>,
+    ) -> Result<bool, PhaseError> {
+        let disk = read_remote_file(session, params::K3S_CONFIG_PATH).await?;
+        Ok(same_contents(disk.as_deref(), desired))
+    }
+
+    /// A server is converged when k3s runs with the wanted unit and config.
+    async fn server_converged(
+        &self,
+        session: &dyn RemoteExec,
+        server: &ResolvedNode,
+        index: usize,
+    ) -> Result<bool, PhaseError> {
+        if !k3s_active(session).await? {
+            return Ok(false);
+        }
+        if !self
+            .unit_matches(session, &self.server_unit_redacted(server, index))
+            .await?
+        {
+            return Ok(false);
+        }
+        let desired = self.desired_config(true);
+        self.config_matches(session, desired.as_deref()).await
+    }
+
+    /// An agent is converged when k3s runs with the wanted unit and no
+    /// server config file.
+    async fn agent_converged(
+        &self,
+        session: &dyn RemoteExec,
+        agent: &ResolvedNode,
+    ) -> Result<bool, PhaseError> {
+        if !k3s_active(session).await? {
+            return Ok(false);
+        }
+        if !self
+            .unit_matches(session, &self.agent_unit_redacted(agent))
+            .await?
+        {
+            return Ok(false);
+        }
+        self.config_matches(session, None).await
+    }
+
+    /// Reconcile the config file; returns whether it changed.
+    async fn write_config_if_changed(
+        &self,
+        session: &dyn RemoteExec,
+        is_server: bool,
+    ) -> Result<bool, PhaseError> {
+        let desired = self.desired_config(is_server);
+        if self.config_matches(session, desired.as_deref()).await? {
+            return Ok(false);
+        }
+        match &desired {
+            Some(yaml) => {
+                session
+                    .write_file(params::K3S_CONFIG_PATH, yaml.as_bytes())
+                    .await
+                    .map_err(retry)?;
+                // The credentials never go on a command line.
+                run_commands(
+                    session,
+                    &[format!("sudo -n chmod 600 {}", params::K3S_CONFIG_PATH)],
+                )
+                .await?;
+                self.wrote_config.store(true, Ordering::SeqCst);
+            }
+            None => {
+                run_commands(
+                    session,
+                    &[format!("sudo -n rm -f {}", params::K3S_CONFIG_PATH)],
+                )
+                .await?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// kube-vip lives on the seed server only.
+    async fn seed_kube_vip(
+        &self,
+        session: &dyn RemoteExec,
+        index: usize,
+    ) -> Result<(), PhaseError> {
+        if index != 0 || self.ctx.config.network.api_vip.is_none() {
+            return Ok(());
+        }
+        let manifest = params::kube_vip_manifest(&self.ctx.config, &self.ctx.config.proxmox.bridge);
+        let path = format!("{}/kube-vip.yaml", params::K3S_MANIFESTS_DIR);
+        run_commands(
+            session,
+            &[format!("sudo -n mkdir -p {}", params::K3S_MANIFESTS_DIR)],
+        )
+        .await?;
+        session
+            .write_file(&path, manifest.as_bytes())
+            .await
+            .map_err(retry)
+    }
+
+    /// daemon-reload/restart/start, depending on what changed.
+    async fn converge_service(
+        &self,
+        session: &dyn RemoteExec,
+        was_active: bool,
+        unit_changed: bool,
+        changed: bool,
+    ) -> Result<(), PhaseError> {
+        let mut commands = Vec::new();
+        if unit_changed {
+            commands.push("sudo -n systemctl daemon-reload".to_owned());
+        }
+        if was_active && changed {
+            commands.push("sudo -n systemctl restart k3s".to_owned());
+        } else if !was_active {
+            commands.push("sudo -n systemctl enable --now k3s".to_owned());
+        }
+        if commands.is_empty() {
+            return Ok(());
+        }
+        run_commands(session, &commands).await
+    }
+
+    async fn apply_server(
+        &self,
+        events: &EventBus,
+        server: &ResolvedNode,
+        index: usize,
+        seed_session: &dyn RemoteExec,
+    ) -> Result<(), PhaseError> {
+        let session = self.factory.connect(server).await.map_err(retry)?;
+        let was_active = k3s_active(session.as_ref()).await?;
+        let version_changed = ensure_k3s_binary(session.as_ref(), &self.ctx.config).await?;
+        if version_changed {
+            events.log(
+                self.id(),
+                format!(
+                    "installing k3s {} on {}",
+                    self.ctx.config.cluster.k3s_version, server.name
+                ),
+            );
+        }
+
+        let unit_changed = !self
+            .unit_matches(session.as_ref(), &self.server_unit_redacted(server, index))
+            .await?;
+        if unit_changed {
+            // The seed must be up before additional servers join etcd.
+            let join = match self.join_target(index) {
+                Some(ip) => Some((
+                    ip,
+                    fetch_join_token(self.ctx.first_server(), self.factory.as_ref()).await?,
+                )),
+                None => None,
+            };
+            let unit = params::k3s_service_unit(&params::k3s_server_args(
+                &self.ctx.config,
+                server,
+                index == 0,
+                join.as_ref()
+                    .map(|(ip, token)| (ip.as_str(), token.as_str())),
+            ));
+            session
+                .write_file(K3S_UNIT_PATH, unit.as_bytes())
+                .await
+                .map_err(retry)?;
+        }
+
+        let config_changed = self.write_config_if_changed(session.as_ref(), true).await?;
+        self.seed_kube_vip(session.as_ref(), index).await?;
+        self.converge_service(
+            session.as_ref(),
+            was_active,
+            unit_changed,
+            version_changed || unit_changed || config_changed,
+        )
+        .await?;
+
+        wait_node_ready(seed_session, &server.name, self.ctx.node_timeout).await?;
+        let health = session
+            .exec(params::ETCD_HEALTH_COMMAND)
+            .await
+            .map_err(retry)?;
+        if !health.success() {
+            return Err(PhaseError::Retryable(format!(
+                "etcd health check failed on {}: {}",
+                server.name,
+                health.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn apply_agent(
+        &self,
+        events: &EventBus,
+        agent: &ResolvedNode,
+        seed_session: &dyn RemoteExec,
+    ) -> Result<(), PhaseError> {
+        let session = self.factory.connect(agent).await.map_err(retry)?;
+        let was_active = k3s_active(session.as_ref()).await?;
+        let version_changed = ensure_k3s_binary(session.as_ref(), &self.ctx.config).await?;
+        if version_changed {
+            events.log(
+                self.id(),
+                format!(
+                    "installing k3s {} on {}",
+                    self.ctx.config.cluster.k3s_version, agent.name
+                ),
+            );
+        }
+
+        let unit_changed = !self
+            .unit_matches(session.as_ref(), &self.agent_unit_redacted(agent))
+            .await?;
+        if unit_changed {
+            let token = fetch_join_token(self.ctx.first_server(), self.factory.as_ref()).await?;
+            let server_ip = self.ctx.first_server().ip.addr().to_string();
+            let unit = params::k3s_service_unit(&params::k3s_agent_args(
+                &self.ctx.config,
+                agent,
+                &server_ip,
+                &token,
+            ));
+            session
+                .write_file(K3S_UNIT_PATH, unit.as_bytes())
+                .await
+                .map_err(retry)?;
+        }
+
+        let config_changed = self
+            .write_config_if_changed(session.as_ref(), false)
+            .await?;
+        self.converge_service(
+            session.as_ref(),
+            was_active,
+            unit_changed,
+            version_changed || unit_changed || config_changed,
+        )
+        .await?;
+        wait_node_ready(seed_session, &agent.name, self.ctx.node_timeout).await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -984,97 +1394,104 @@ impl Phase for InstallK3sPhase {
     }
 
     async fn check(&self) -> Result<bool, PhaseError> {
-        let server = self.ctx.first_server();
-        let session = self.factory.connect(server).await.map_err(retry)?;
-        let output = session
-            .exec("systemctl is-active --quiet k3s")
+        for (index, server) in self.ctx.plan.servers.iter().enumerate() {
+            let session = self.factory.connect(server).await.map_err(retry)?;
+            if !self
+                .server_converged(session.as_ref(), server, index)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        for agent in &self.ctx.plan.agents {
+            let session = self.factory.connect(agent).await.map_err(retry)?;
+            if !self.agent_converged(session.as_ref(), agent).await? {
+                return Ok(false);
+            }
+        }
+        // The right unit can still be NotReady (etcd quorum, CNI, ...); that
+        // must re-apply rather than skip.
+        let seed_session = self
+            .factory
+            .connect(self.ctx.first_server())
             .await
             .map_err(retry)?;
-        Ok(output.success())
+        for node in self.ctx.plan.nodes() {
+            let output = seed_session
+                .exec(&params::k3s_node_ready_command(&node.name))
+                .await
+                .map_err(retry)?;
+            if output.stdout.trim() != "True" {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn apply(&self, events: &EventBus) -> Result<(), PhaseError> {
-        let version = &self.ctx.config.cluster.k3s_version;
-        let arch = self.ctx.config.os.arch;
-        let download = params::k3s_download_url(version, arch);
-        let checksums = format!(
-            "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
-            params::k3s_checksum_asset(arch)
-        );
-        let asset = params::k3s_asset_name(arch);
-        let first = self.ctx.first_server().clone();
+        let seed = self.ctx.first_server();
+        let seed_session = self.factory.connect(seed).await.map_err(retry)?;
+        for (index, server) in self.ctx.plan.servers.iter().enumerate() {
+            self.apply_server(events, server, index, seed_session.as_ref())
+                .await?;
+        }
+        for agent in &self.ctx.plan.agents {
+            self.apply_agent(events, agent, seed_session.as_ref())
+                .await?;
+        }
+        Ok(())
+    }
 
+    async fn verify(&self) -> Result<(), PhaseError> {
         for (index, server) in self.ctx.plan.servers.iter().enumerate() {
             let session = self.factory.connect(server).await.map_err(retry)?;
-            events.log(
-                self.id(),
-                format!("installing k3s {version} on {}", server.name),
-            );
-            run_commands(
-                session.as_ref(),
-                &params::k3s_install_commands(&self.ctx.config, &download, &checksums, asset),
-            )
-            .await?;
-
-            let join = if index == 0 {
-                None
-            } else {
-                // Seed must be up before additional servers join etcd.
-                let token = fetch_join_token(&first, self.factory.as_ref()).await?;
-                Some((first.ip.addr().to_string(), token))
-            };
-            let unit = params::k3s_service_unit(&params::k3s_server_args(
-                &self.ctx.config,
-                server,
-                index == 0,
-                join.as_ref()
-                    .map(|(ip, token)| (ip.as_str(), token.as_str())),
-            ));
-            session
-                .write_file("/etc/systemd/system/k3s.service", unit.as_bytes())
-                .await
-                .map_err(retry)?;
-
-            // kube-vip lives on the seed server only.
-            if index == 0 && self.ctx.config.network.api_vip.is_some() {
-                let manifest =
-                    params::kube_vip_manifest(&self.ctx.config, &self.ctx.config.proxmox.bridge);
-                let path = format!("{}/kube-vip.yaml", params::K3S_MANIFESTS_DIR);
-                run_commands(
-                    session.as_ref(),
-                    &[format!("sudo -n mkdir -p {}", params::K3S_MANIFESTS_DIR)],
-                )
-                .await?;
-                session
-                    .write_file(&path, manifest.as_bytes())
-                    .await
-                    .map_err(retry)?;
+            if !self
+                .server_converged(session.as_ref(), server, index)
+                .await?
+            {
+                return Err(PhaseError::Retryable(format!(
+                    "k3s is not converged on {}",
+                    server.name
+                )));
             }
+        }
+        for agent in &self.ctx.plan.agents {
+            let session = self.factory.connect(agent).await.map_err(retry)?;
+            if !self.agent_converged(session.as_ref(), agent).await? {
+                return Err(PhaseError::Retryable(format!(
+                    "the k3s agent is not converged on {}",
+                    agent.name
+                )));
+            }
+        }
 
+        let seed = self.ctx.first_server();
+        let seed_session = self.factory.connect(seed).await.map_err(retry)?;
+        for node in self
+            .ctx
+            .plan
+            .servers
+            .iter()
+            .chain(self.ctx.plan.agents.iter())
+        {
+            wait_node_ready(seed_session.as_ref(), &node.name, self.ctx.node_timeout).await?;
+        }
+        if self.wrote_config.load(Ordering::SeqCst) {
             run_commands(
-                session.as_ref(),
+                seed_session.as_ref(),
                 &[
-                    "sudo -n systemctl daemon-reload".to_owned(),
-                    "sudo -n systemctl enable --now k3s".to_owned(),
+                    SNAPSHOT_SAVE_COMMAND.to_owned(),
+                    SNAPSHOT_LS_COMMAND.to_owned(),
                 ],
             )
             .await?;
         }
         Ok(())
     }
-
-    async fn verify(&self) -> Result<(), PhaseError> {
-        let seed = self.ctx.first_server();
-        let session = self.factory.connect(seed).await.map_err(retry)?;
-        for server in &self.ctx.plan.servers {
-            wait_node_ready(session.as_ref(), &server.name, self.ctx.node_timeout).await?;
-        }
-        Ok(())
-    }
 }
 
-/// Fetch the join token from the first server and bring every agent into
-/// the cluster with its own k3s agent unit.
+/// Bring every planned agent into the cluster with its own k3s agent unit;
+/// agents that already run and are Ready are left alone.
 pub struct JoinAgentsPhase {
     pub ctx: Arc<ProvisionContext>,
     pub factory: Arc<dyn SshSessionFactory>,
@@ -1085,22 +1502,23 @@ impl JoinAgentsPhase {
         fetch_join_token(self.ctx.first_server(), self.factory.as_ref()).await
     }
 
-    async fn all_agents_ready(&self) -> Result<bool, PhaseError> {
-        if self.ctx.plan.agents.is_empty() {
-            return Ok(true);
-        }
-        let server = self.ctx.first_server();
-        let session = self.factory.connect(server).await.map_err(retry)?;
-        for agent in &self.ctx.plan.agents {
-            let output = session
-                .exec(&params::k3s_node_ready_command(&agent.name))
-                .await
-                .map_err(retry)?;
-            if output.stdout.trim() != "True" {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    /// Server-side probe: has the node joined and reported Ready?
+    async fn agent_ready(
+        &self,
+        server_session: &dyn RemoteExec,
+        name: &str,
+    ) -> Result<bool, PhaseError> {
+        let output = server_session
+            .exec(&params::k3s_node_ready_command(name))
+            .await
+            .map_err(retry)?;
+        Ok(output.stdout.trim() == "True")
+    }
+
+    /// The node's own k3s service is running (agent mode).
+    async fn agent_active(&self, agent: &ResolvedNode) -> Result<bool, PhaseError> {
+        let session = self.factory.connect(agent).await.map_err(retry)?;
+        k3s_active(session.as_ref()).await
     }
 }
 
@@ -1115,35 +1533,58 @@ impl Phase for JoinAgentsPhase {
     }
 
     async fn check(&self) -> Result<bool, PhaseError> {
-        self.all_agents_ready().await
+        if self.ctx.plan.agents.is_empty() {
+            return Ok(true);
+        }
+        let server = self.ctx.first_server();
+        let server_session = self.factory.connect(server).await.map_err(retry)?;
+        for agent in &self.ctx.plan.agents {
+            if !self.agent_active(agent).await? {
+                return Ok(false);
+            }
+            if !self
+                .agent_ready(server_session.as_ref(), &agent.name)
+                .await?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn apply(&self, events: &EventBus) -> Result<(), PhaseError> {
         if self.ctx.plan.agents.is_empty() {
             return Ok(());
         }
-        let token = self.join_token().await?;
-        let version = &self.ctx.config.cluster.k3s_version;
-        let arch = self.ctx.config.os.arch;
-        let download = params::k3s_download_url(version, arch);
-        let checksums = format!(
-            "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
-            params::k3s_checksum_asset(arch)
-        );
-        let asset = params::k3s_asset_name(arch);
-        let server_ip = self.ctx.first_server().ip.addr().to_string();
+        let server = self.ctx.first_server();
+        let server_session = self.factory.connect(server).await.map_err(retry)?;
+        let server_ip = server.ip.addr().to_string();
 
+        // First pass: an agent already running and Ready stays untouched.
+        let mut pending = Vec::new();
         for agent in &self.ctx.plan.agents {
+            if self.agent_active(agent).await?
+                && self
+                    .agent_ready(server_session.as_ref(), &agent.name)
+                    .await?
+            {
+                events.log(self.id(), format!("{} is already joined", agent.name));
+            } else {
+                pending.push(agent);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let token = self.join_token().await?;
+        for agent in pending {
             let session = self.factory.connect(agent).await.map_err(retry)?;
             events.log(
                 self.id(),
                 format!("joining {} to https://{server_ip}:6443", agent.name),
             );
-            run_commands(
-                session.as_ref(),
-                &params::k3s_install_commands(&self.ctx.config, &download, &checksums, asset),
-            )
-            .await?;
+            ensure_k3s_binary(session.as_ref(), &self.ctx.config).await?;
             let unit = params::k3s_service_unit(&params::k3s_agent_args(
                 &self.ctx.config,
                 agent,
@@ -1151,7 +1592,7 @@ impl Phase for JoinAgentsPhase {
                 &token,
             ));
             session
-                .write_file("/etc/systemd/system/k3s.service", unit.as_bytes())
+                .write_file(K3S_UNIT_PATH, unit.as_bytes())
                 .await
                 .map_err(retry)?;
             run_commands(
@@ -1162,6 +1603,7 @@ impl Phase for JoinAgentsPhase {
                 ],
             )
             .await?;
+            wait_node_ready(server_session.as_ref(), &agent.name, self.ctx.node_timeout).await?;
         }
         Ok(())
     }
@@ -1283,7 +1725,9 @@ async fn fetch_join_token(
     Ok(token)
 }
 
-async fn wait_node_ready(
+/// Poll `k3s_node_ready_command` on `session` until the node reports Ready
+/// (bounded by `timeout`).
+pub async fn wait_node_ready(
     session: &dyn RemoteExec,
     node_name: &str,
     timeout: Duration,
@@ -1328,14 +1772,18 @@ mod ssh_phase_tests {
         };
     }
 
-    /// Shared scripted session: queued exec results, fixed read_file body,
-    /// recorded file writes. Unscripted execs succeed with empty output.
+    /// Shared scripted session: a tiny in-memory filesystem plus queued exec
+    /// results. `script` answers every matching command; unscripted execs
+    /// succeed with empty output.
     #[derive(Default)]
     struct ScriptedSessionInner {
         exec_outputs: std::sync::Mutex<VecDeque<ExecOutput>>,
         exec_commands: std::sync::Mutex<Vec<String>>,
+        scripted: std::sync::Mutex<Vec<(String, ExecOutput)>>,
         read_file: std::sync::Mutex<Option<Vec<u8>>>,
+        files: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
         written_files: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        ops: std::sync::Mutex<Vec<String>>,
     }
 
     #[derive(Clone)]
@@ -1356,12 +1804,36 @@ mod ssh_phase_tests {
             self.0.exec_outputs.std_guard().push_back(output);
         }
 
+        /// Answer every exec whose command contains `fragment` with `output`.
+        fn script(&self, fragment: &str, output: ExecOutput) {
+            self.0
+                .scripted
+                .std_guard()
+                .push((fragment.to_owned(), output));
+        }
+
+        fn script_stdout(&self, fragment: &str, stdout: &str) {
+            self.script(
+                fragment,
+                ExecOutput {
+                    exit_code: 0,
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                },
+            );
+        }
+
         fn written(&self) -> std::sync::MutexGuard<'_, Vec<(String, Vec<u8>)>> {
             self.0.written_files.std_guard()
         }
 
         fn exec_commands(&self) -> Vec<String> {
             self.0.exec_commands.std_guard().clone()
+        }
+
+        /// Ordered `exec`/`write` log, for asserting command sequences.
+        fn ops(&self) -> Vec<String> {
+            self.0.ops.std_guard().clone()
         }
     }
 
@@ -1384,6 +1856,27 @@ mod ssh_phase_tests {
     impl RemoteExec for ScriptedSession {
         async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
             self.0.exec_commands.std_guard().push(command.to_owned());
+            self.0.ops.std_guard().push(format!("exec {command}"));
+            if let Some(path) = command.strip_prefix("sudo -n cat ") {
+                let contents = self.0.files.std_guard().get(path.trim()).cloned();
+                if let Some(contents) = contents {
+                    return Ok(ExecOutput {
+                        exit_code: 0,
+                        stdout: String::from_utf8_lossy(&contents).into_owned(),
+                        stderr: String::new(),
+                    });
+                }
+            }
+            if let Some(output) = self
+                .0
+                .scripted
+                .std_guard()
+                .iter()
+                .find(|(fragment, _)| command.contains(fragment.as_str()))
+                .map(|(_, output)| output.clone())
+            {
+                return Ok(output);
+            }
             let popped = self.0.exec_outputs.std_guard().pop_front();
             Ok(popped.unwrap_or(ExecOutput {
                 exit_code: 0,
@@ -1404,7 +1897,9 @@ mod ssh_phase_tests {
             self.0
                 .written_files
                 .std_guard()
-                .push((remote.to_owned(), contents));
+                .push((remote.to_owned(), contents.clone()));
+            self.0.ops.std_guard().push(format!("upload {remote}"));
+            self.0.files.std_guard().insert(remote.to_owned(), contents);
             Ok(())
         }
 
@@ -1421,6 +1916,11 @@ mod ssh_phase_tests {
                 .written_files
                 .std_guard()
                 .push((remote.to_owned(), contents.to_vec()));
+            self.0.ops.std_guard().push(format!("write {remote}"));
+            self.0
+                .files
+                .std_guard()
+                .insert(remote.to_owned(), contents.to_vec());
             Ok(())
         }
     }
@@ -2188,6 +2688,89 @@ mod ssh_phase_tests {
         })
     }
 
+    fn factory_with(sessions: Vec<(&str, ScriptedSession)>) -> Arc<ScriptedFactory> {
+        let factory = Arc::new(ScriptedFactory::default());
+        for (name, session) in sessions {
+            factory
+                .sessions
+                .std_guard()
+                .insert(name.to_owned(), session);
+        }
+        factory
+    }
+
+    fn install_phase(
+        context: &Arc<ProvisionContext>,
+        factory: &Arc<ScriptedFactory>,
+        s3: Option<Arc<params::ResolvedS3>>,
+    ) -> InstallK3sPhase {
+        InstallK3sPhase::new(
+            std::sync::Arc::clone(context),
+            std::sync::Arc::clone(factory) as Arc<dyn SshSessionFactory>,
+            s3,
+        )
+    }
+
+    /// Single-server context with S3 snapshots configured.
+    fn single_server_context(
+        config: pvekube_core::config::ClusterConfig,
+        home: &std::path::Path,
+    ) -> Arc<ProvisionContext> {
+        ctx_full(
+            config,
+            ClusterPlan {
+                template_vmids: vec![("pve1".to_owned(), 9000)],
+                servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
+                agents: vec![],
+            },
+            home,
+            Arc::new(UnusedProxmox),
+            Arc::new(ScriptedFactory::default()),
+            None,
+        )
+    }
+
+    fn s3_config() -> pvekube_core::config::ClusterConfig {
+        use pvekube_core::config::SecretRef;
+        let mut config = test_config();
+        config.k3s.etcd_snapshots.s3 = Some(pvekube_core::EtcdS3 {
+            bucket: "pvekube-snapshots".to_owned(),
+            endpoint: Some("https://minio.example.test".to_owned()),
+            region: Some("us-east-1".to_owned()),
+            access_key: SecretRef::Env {
+                env: "S3_ACCESS_KEY".to_owned(),
+            },
+            secret_key: SecretRef::Env {
+                env: "S3_SECRET_KEY".to_owned(),
+            },
+        });
+        config
+    }
+
+    fn s3_credentials() -> Arc<params::ResolvedS3> {
+        Arc::new(params::ResolvedS3 {
+            access_key: secrecy::SecretString::from("AKIA-test"),
+            secret_key: secrecy::SecretString::from("s3cr3t"),
+        })
+    }
+
+    #[test]
+    fn redact_token_masks_every_token_argument() {
+        let unit = "ExecStart=/usr/local/bin/k3s server --server=https://10.0.0.1:6443 --token=K10abc::server:token --tls-san=10.0.0.1\n";
+        let redacted = redact_token(unit);
+        assert!(redacted.contains("--token=REDACTED"), "{redacted}");
+        assert!(!redacted.contains("K10abc"), "{redacted}");
+        assert!(
+            redacted.contains("--server=https://10.0.0.1:6443"),
+            "{redacted}"
+        );
+        assert_eq!(redact_token("--token=abc"), "--token=REDACTED");
+        assert_eq!(
+            redact_token("--token=a --x=1 --token=b\n"),
+            "--token=REDACTED --x=1 --token=REDACTED\n"
+        );
+    }
+
     #[tokio::test]
     async fn os_prep_runs_then_reports_converged() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2227,23 +2810,179 @@ mod ssh_phase_tests {
             agents: vec![],
         };
         let context = ctx(plan, home.path());
-        let factory = ScriptedFactory::with_session("k3s-server-1", ScriptedSession::always_ok());
-        let phase = InstallK3sPhase {
-            ctx: std::sync::Arc::clone(&context),
-            factory: std::sync::Arc::clone(&factory) as Arc<dyn SshSessionFactory>,
-        };
+        let session = ScriptedSession::always_ok();
+        session.script_stdout("kubectl get node k3s-server-1", "True");
+        let factory = factory_with(vec![("k3s-server-1", session.clone())]);
+        let phase = install_phase(&context, &factory, None);
 
         let events = EventBus::new(16);
         phase.apply(&events).await.expect("apply");
 
-        let session = factory.session("k3s-server-1");
         let written = session.written();
         assert_eq!(written.len(), 1);
-        assert_eq!(written[0].0, "/etc/systemd/system/k3s.service");
+        assert_eq!(written[0].0, K3S_UNIT_PATH);
         let unit = String::from_utf8(written[0].1.clone()).expect("unit");
         assert!(unit.contains("k3s server"));
         assert!(unit.contains("--cluster-init"));
         assert!(unit.contains("--disable=servicelb"));
+    }
+
+    #[tokio::test]
+    async fn install_k3s_check_is_convergent_per_node() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let plan = ClusterPlan {
+            template_vmids: vec![("pve1".to_owned(), 9000)],
+            servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
+            agents: vec![resolved("k3s-agent-1", "192.168.10.21", NodeRole::Agent)],
+        };
+        let context = ctx(plan, home.path());
+        let config = &context.config;
+
+        let server_unit = params::k3s_service_unit(&params::k3s_server_args(
+            config,
+            &context.plan.servers[0],
+            true,
+            None,
+        ));
+        let server_session = ScriptedSession::always_ok();
+        server_session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        server_session.script_stdout(&format!("sudo -n cat {K3S_UNIT_PATH}"), &server_unit);
+        // check() also requires every node Ready (probed from the seed).
+        server_session.script_stdout("kubectl get node k3s-server-1", "True");
+        server_session.script_stdout("kubectl get node k3s-agent-1", "True");
+
+        // The agent's on-disk unit carries the real token: it must compare
+        // equal once both sides are redacted.
+        let agent_unit = params::k3s_service_unit(&params::k3s_agent_args(
+            config,
+            &context.plan.agents[0],
+            "192.168.10.11",
+            "K10real::server:token",
+        ));
+        let agent_session = ScriptedSession::always_ok();
+        agent_session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        agent_session.script_stdout(&format!("sudo -n cat {K3S_UNIT_PATH}"), &agent_unit);
+
+        let factory = factory_with(vec![
+            ("k3s-server-1", server_session),
+            ("k3s-agent-1", agent_session),
+        ]);
+        let phase = install_phase(&context, &factory, None);
+
+        assert!(phase.check().await.expect("check"));
+    }
+
+    #[tokio::test]
+    async fn install_k3s_apply_rewrites_a_changed_unit_and_restarts() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let plan = ClusterPlan {
+            template_vmids: vec![("pve1".to_owned(), 9000)],
+            servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
+            agents: vec![],
+        };
+        let context = ctx(plan, home.path());
+        let session = ScriptedSession::always_ok();
+        session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        session.script_stdout(&format!("sudo -n cat {K3S_VERSION_PATH}"), "v1.37.2+k3s1\n");
+        session.script_stdout(
+            &format!("sudo -n cat {K3S_UNIT_PATH}"),
+            "ExecStart=/usr/local/bin/k3s server --node-name=old\n",
+        );
+        session.script_stdout("kubectl get node k3s-server-1", "True");
+        let factory = factory_with(vec![("k3s-server-1", session.clone())]);
+        let phase = install_phase(&context, &factory, None);
+
+        assert!(!phase.check().await.expect("check before"));
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+
+        let written = session.written();
+        assert_eq!(written.len(), 1);
+        let unit = String::from_utf8(written[0].1.clone()).expect("unit");
+        assert!(unit.contains("--cluster-init"), "{unit}");
+        let commands = session.exec_commands().join("\n");
+        assert!(
+            commands.contains("sudo -n systemctl daemon-reload"),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("sudo -n systemctl restart k3s"),
+            "{commands}"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_k3s_writes_the_s3_config_once_with_chmod() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let context = single_server_context(s3_config(), home.path());
+        let session = ScriptedSession::always_ok();
+        session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        session.script_stdout(&format!("sudo -n cat {K3S_VERSION_PATH}"), "v1.37.2+k3s1\n");
+        session.script_stdout("kubectl get node k3s-server-1", "True");
+        let factory = factory_with(vec![("k3s-server-1", session.clone())]);
+        let phase = install_phase(&context, &factory, Some(s3_credentials()));
+
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+
+        let ops = session.ops();
+        let write = format!("write {}", params::K3S_CONFIG_PATH);
+        let config_writes: Vec<usize> = ops
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| op.as_str() == write)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(config_writes.len(), 1, "{ops:?}");
+        let chmod = ops
+            .iter()
+            .position(|op| op.contains(&format!("chmod 600 {}", params::K3S_CONFIG_PATH)))
+            .expect("chmod after the write");
+        assert!(chmod > config_writes[0], "{ops:?}");
+
+        let contents = session
+            .written()
+            .iter()
+            .find(|(path, _)| path == params::K3S_CONFIG_PATH)
+            .map(|(_, contents)| String::from_utf8_lossy(contents).into_owned())
+            .expect("config file");
+        assert!(contents.contains("pvekube-snapshots"), "{contents}");
+        assert!(contents.contains("s3cr3t"), "{contents}");
+    }
+
+    #[tokio::test]
+    async fn install_k3s_verify_probes_snapshots_only_after_writing_the_config() {
+        // S3 configured: `apply` writes the config, `verify` snapshots.
+        let home = tempfile::tempdir().expect("tempdir");
+        let context = single_server_context(s3_config(), home.path());
+        let session = ScriptedSession::always_ok();
+        session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        session.script_stdout(&format!("sudo -n cat {K3S_VERSION_PATH}"), "v1.37.2+k3s1\n");
+        session.script_stdout("kubectl get node k3s-server-1", "True");
+        let factory = factory_with(vec![("k3s-server-1", session.clone())]);
+        let phase = install_phase(&context, &factory, Some(s3_credentials()));
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+        phase.verify().await.expect("verify");
+        let commands = session.exec_commands().join("\n");
+        assert!(commands.contains(SNAPSHOT_SAVE_COMMAND), "{commands}");
+        assert!(commands.contains(SNAPSHOT_LS_COMMAND), "{commands}");
+
+        // No S3: nothing was written, so `verify` stays quiet.
+        let home = tempfile::tempdir().expect("tempdir");
+        let context = single_server_context(test_config(), home.path());
+        let session = ScriptedSession::always_ok();
+        session.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        session.script_stdout(&format!("sudo -n cat {K3S_VERSION_PATH}"), "v1.37.2+k3s1\n");
+        session.script_stdout("kubectl get node k3s-server-1", "True");
+        let factory = factory_with(vec![("k3s-server-1", session.clone())]);
+        let phase = install_phase(&context, &factory, None);
+        phase.apply(&events).await.expect("apply");
+        phase.verify().await.expect("verify");
+        assert!(
+            !session.exec_commands().join("\n").contains("etcd-snapshot"),
+            "no snapshot without a config write"
+        );
     }
 
     #[tokio::test]
@@ -2256,41 +2995,76 @@ mod ssh_phase_tests {
         };
         let context = ctx(plan, home.path());
         let server_session = ScriptedSession::always_ok();
-        server_session.queue_exec(ExecOutput {
-            exit_code: 0,
-            stdout: "K10abcdef::server:token\n".to_owned(),
-            stderr: String::new(),
-        });
-        // Server-side readiness probe for verify().
-        server_session.queue_exec(ExecOutput {
-            exit_code: 0,
-            stdout: "True".to_owned(),
-            stderr: String::new(),
-        });
-        let factory = ScriptedFactory::default();
-        factory
-            .sessions
-            .std_guard()
-            .insert("k3s-server-1".to_owned(), server_session);
-        factory
-            .sessions
-            .std_guard()
-            .insert("k3s-agent-1".to_owned(), ScriptedSession::always_ok());
+        server_session.script_stdout(
+            "cat /var/lib/rancher/k3s/server/token",
+            "K10abcdef::server:token\n",
+        );
+        server_session.script_stdout("kubectl get node k3s-agent-1", "True");
+        let agent_session = ScriptedSession::always_ok();
+        let factory = factory_with(vec![
+            ("k3s-server-1", server_session),
+            ("k3s-agent-1", agent_session.clone()),
+        ]);
 
         let phase = JoinAgentsPhase {
             ctx: std::sync::Arc::clone(&context),
-            factory: Arc::new(factory.clone()) as Arc<dyn SshSessionFactory>,
+            factory: std::sync::Arc::clone(&factory) as Arc<dyn SshSessionFactory>,
         };
         let events = EventBus::new(16);
         phase.apply(&events).await.expect("apply");
 
-        let session = factory.session("k3s-agent-1");
-        let written = session.written();
+        let written = agent_session.written();
         assert_eq!(written.len(), 1);
         let unit = String::from_utf8(written[0].1.clone()).expect("unit");
         assert!(unit.contains("k3s agent"));
         assert!(unit.contains("--server=https://192.168.10.11:6443"));
         assert!(unit.contains("--token=K10abcdef::server:token"));
+    }
+
+    #[tokio::test]
+    async fn join_agents_skips_active_and_ready_agents() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let plan = ClusterPlan {
+            template_vmids: vec![("pve1".to_owned(), 9000)],
+            servers: vec![resolved("k3s-server-1", "192.168.10.11", NodeRole::Server)],
+            agents: vec![
+                resolved("k3s-agent-1", "192.168.10.21", NodeRole::Agent),
+                resolved("k3s-agent-2", "192.168.10.22", NodeRole::Agent),
+            ],
+        };
+        let context = ctx(plan, home.path());
+        let server_session = ScriptedSession::always_ok();
+        server_session.script_stdout(
+            "cat /var/lib/rancher/k3s/server/token",
+            "K10tok::server:token\n",
+        );
+        server_session.script_stdout("kubectl get node k3s-agent-1", "True");
+        server_session.script_stdout("kubectl get node k3s-agent-2", "True");
+
+        let joined = ScriptedSession::always_ok();
+        joined.script_stdout(K3S_ACTIVE_COMMAND, "active");
+        let fresh = ScriptedSession::always_ok();
+
+        let factory = factory_with(vec![
+            ("k3s-server-1", server_session),
+            ("k3s-agent-1", joined.clone()),
+            ("k3s-agent-2", fresh.clone()),
+        ]);
+        let phase = JoinAgentsPhase {
+            ctx: std::sync::Arc::clone(&context),
+            factory: std::sync::Arc::clone(&factory) as Arc<dyn SshSessionFactory>,
+        };
+        let events = EventBus::new(16);
+        phase.apply(&events).await.expect("apply");
+
+        assert!(
+            joined.written().is_empty(),
+            "an active and Ready agent is left alone"
+        );
+        let written = fresh.written();
+        assert_eq!(written.len(), 1);
+        let unit = String::from_utf8(written[0].1.clone()).expect("unit");
+        assert!(unit.contains("--token=K10tok::server:token"), "{unit}");
     }
 
     #[tokio::test]

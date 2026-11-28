@@ -14,9 +14,9 @@ pub mod state;
 pub mod validate;
 
 pub use cluster_state::{
-    ClusterState, NodeRecord, TemplateRecord, load_cluster_state, save_cluster_state,
+    AddonRecord, ClusterState, NodeRecord, TemplateRecord, load_cluster_state, save_cluster_state,
 };
-pub use config::{API_VERSION, ClusterConfig, SCHEMA_VERSION, TemplateStrategy};
+pub use config::{API_VERSION, ClusterConfig, EtcdS3, SCHEMA_VERSION, TemplateStrategy};
 pub use error::{ConfigError, from_path, from_yaml_str};
 pub use events::{EventBus, PhaseEvent, PhaseId, PhaseOutcome};
 pub use global_config::{

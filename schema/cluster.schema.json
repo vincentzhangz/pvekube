@@ -215,6 +215,38 @@
       ],
       "type": "string"
     },
+    "EtcdS3": {
+      "additionalProperties": false,
+      "properties": {
+        "accessKey": {
+          "$ref": "#/$defs/SecretRef"
+        },
+        "bucket": {
+          "type": "string"
+        },
+        "endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "secretKey": {
+          "$ref": "#/$defs/SecretRef"
+        }
+      },
+      "required": [
+        "bucket",
+        "accessKey",
+        "secretKey"
+      ],
+      "type": "object"
+    },
     "EtcdSnapshots": {
       "additionalProperties": false,
       "properties": {
@@ -223,6 +255,17 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "s3": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EtcdS3"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Off-cluster snapshot upload; the credentials are written to the k3s\nconfig file on the node, never to the command line."
         },
         "schedule": {
           "default": "0 */6 * * *",

@@ -50,6 +50,14 @@ pub fn enabled_addons(config: &pvekube_core::config::ClusterConfig) -> Vec<Box<d
         .collect()
 }
 
+/// Istio revision string for a component version (`1.32.0` → `1-32-0`).
+/// Chart release names, istiod deployments and namespace labels all key off
+/// it, so two revisions of the same mesh can coexist during a canary.
+#[must_use]
+pub fn revision_for(version: &str) -> String {
+    version.replace('.', "-")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     /// Minimal config shape for renderer tests; fields are mutated by the
@@ -142,6 +150,12 @@ pub(crate) mod tests {
         let addons = known_addons();
         let ids: Vec<&str> = addons.iter().map(|addon| addon.id()).collect();
         assert_eq!(ids, ["metallb", "istio"]);
+    }
+
+    #[test]
+    fn revision_replaces_dots() {
+        assert_eq!(super::revision_for("1.32.0"), "1-32-0");
+        assert_eq!(super::revision_for("1.32.12"), "1-32-12");
     }
 
     #[test]

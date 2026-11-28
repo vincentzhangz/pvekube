@@ -19,6 +19,23 @@ pub trait KubeApplier: Send + Sync {
 
     async fn deployment_available(&self, namespace: &str, name: &str) -> Result<bool, AddonError>;
 
+    /// Whether a Deployment object currently exists (drives the Istio
+    /// canary teardown poll). Not-found is `false`, not an error.
+    async fn deployment_exists(&self, namespace: &str, name: &str) -> Result<bool, AddonError>;
+
+    /// Delete a k3s `HelmChart` resource; a missing chart is a no-op.
+    async fn delete_helm_chart(&self, namespace: &str, name: &str) -> Result<(), AddonError>;
+
+    /// JSON merge-patch a namespace's labels: `labels` are set, `remove`
+    /// keys are set to `null`. Tolerates `metadata.labels` being absent
+    /// because merge patch descends into missing maps.
+    async fn patch_namespace(
+        &self,
+        name: &str,
+        labels: &[(String, String)],
+        remove: &[&str],
+    ) -> Result<(), AddonError>;
+
     async fn service_ingress_ips(
         &self,
         namespace: &str,
@@ -208,6 +225,54 @@ impl KubeApplier for KubeClient {
             })
             .unwrap_or(false);
         Ok(available)
+    }
+
+    async fn deployment_exists(&self, namespace: &str, name: &str) -> Result<bool, AddonError> {
+        let dyntype = self.dyntype("apps/v1", "Deployment");
+        let api: kube::Api<kube::api::DynamicObject> =
+            kube::Api::namespaced_with(self.client.clone(), namespace, &dyntype);
+        let deployment = api
+            .get_opt(name)
+            .await
+            .map_err(|error| AddonError::Kube(error.to_string()))?;
+        Ok(deployment.is_some())
+    }
+
+    async fn delete_helm_chart(&self, namespace: &str, name: &str) -> Result<(), AddonError> {
+        let dyntype = self.dyntype("helm.cattle.io/v1", "HelmChart");
+        let api: kube::Api<kube::api::DynamicObject> =
+            kube::Api::namespaced_with(self.client.clone(), namespace, &dyntype);
+        api.delete_opt(name, &kube::api::DeleteParams::default())
+            .await
+            .map_err(|error| AddonError::Kube(error.to_string()))?;
+        Ok(())
+    }
+
+    async fn patch_namespace(
+        &self,
+        name: &str,
+        labels: &[(String, String)],
+        remove: &[&str],
+    ) -> Result<(), AddonError> {
+        let mut patched = serde_json::Map::new();
+        for (key, value) in labels {
+            patched.insert(key.clone(), serde_json::Value::String(value.clone()));
+        }
+        for key in remove {
+            patched.insert((*key).to_owned(), serde_json::Value::Null);
+        }
+        let patch = serde_json::json!({ "metadata": { "labels": patched } });
+        let dyntype = self.dyntype("v1", "Namespace");
+        let api: kube::Api<kube::api::DynamicObject> =
+            kube::Api::all_with(self.client.clone(), &dyntype);
+        api.patch(
+            name,
+            &kube::core::params::PatchParams::default(),
+            &kube::core::params::Patch::Merge(patch),
+        )
+        .await
+        .map_err(|error| AddonError::Kube(error.to_string()))?;
+        Ok(())
     }
 
     async fn service_ingress_ips(

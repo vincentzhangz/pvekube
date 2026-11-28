@@ -824,6 +824,31 @@ impl<'a> Validator<'a> {
                 "secrets encryption is disabled; enable it for production clusters",
             );
         }
+        if k3s.etcd_snapshots.schedule.trim().is_empty() {
+            self.error(
+                "k3s.snapshot_schedule",
+                "k3s.etcdSnapshots.schedule",
+                "must not be empty",
+            );
+        }
+        if let Some(s3) = &k3s.etcd_snapshots.s3 {
+            if s3.bucket.trim().is_empty() {
+                self.error(
+                    "k3s.snapshot_s3_bucket",
+                    "k3s.etcdSnapshots.s3.bucket",
+                    "must not be empty",
+                );
+            }
+            if s3.endpoint.as_deref().is_some_and(|endpoint| {
+                !endpoint.starts_with("https://") && !endpoint.starts_with("http://")
+            }) {
+                self.error(
+                    "k3s.snapshot_s3_endpoint",
+                    "k3s.etcdSnapshots.s3.endpoint",
+                    "must be an http(s) URL (MinIO and other S3-compatible stores)",
+                );
+            }
+        }
 
         if self.config.metallb.enabled && !k3s.disable.iter().any(|item| item == "servicelb") {
             self.warning(

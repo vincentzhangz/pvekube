@@ -300,11 +300,15 @@ enum Command {
         /// List what would be destroyed without connecting to Proxmox
         #[arg(long)]
         dry_run: bool,
+        /// Also destroy VMs tagged for this cluster that state does not
+        /// record (queries Proxmox; with --dry-run it only reports)
+        #[arg(long)]
+        orphans: bool,
         /// Path to cluster.yaml (overrides --config)
         #[arg(long, short)]
         config: Option<PathBuf>,
     },
-    /// Add or remove agent nodes
+    /// Add or remove agent nodes, or add/remove server nodes
     Scale {
         /// Number of agents to add
         #[arg(long)]
@@ -312,6 +316,13 @@ enum Command {
         /// Agent node name to remove (drain + destroy)
         #[arg(long)]
         remove: Option<String>,
+        /// Server specs to append:
+        /// name=…,ip=…[,proxmoxNode=…][,cpu=…][,memoryMiB=…][,diskGiB=…]
+        #[arg(long = "add-servers")]
+        add_servers: Vec<String>,
+        /// Server node names to retire (etcd member removal + destroy)
+        #[arg(long = "remove-servers")]
+        remove_servers: Vec<String>,
         /// Proceed without confirmation
         #[arg(long)]
         yes: bool,
@@ -656,9 +667,10 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             purge_credentials,
             yes,
             dry_run,
+            orphans,
             config,
         } => {
-            if dry_run {
+            if dry_run && !orphans {
                 let (cluster_config, paths) =
                     config_paths(config.or(cli.config).as_deref(), cli.state_dir.as_deref())?;
                 preview::down_preview(&cluster_config, &paths)?;
@@ -677,6 +689,8 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 &state,
                 include_template,
                 yes,
+                orphans,
+                dry_run,
             ))?;
             if purge_credentials {
                 if !yes {
@@ -689,6 +703,8 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
         Command::Scale {
             add,
             remove,
+            add_servers,
+            remove_servers,
             yes,
             config,
         } => {
@@ -700,7 +716,27 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 commit: option_env!("PVEKUBE_GIT_COMMIT").map(str::to_owned),
             };
-            if let Some(count) = add {
+            if !add_servers.is_empty() {
+                day2::scale_add_servers(&path, &paths, &add_servers, &identity)?;
+                Ok(ExitCode::SUCCESS)
+            } else if !remove_servers.is_empty() {
+                let (_cluster_config, _paths, client, _plan) =
+                    runtime_block_on(day2::load_context(Some(&path), cli.state_dir.as_deref()))?;
+                let mut state = pvekube_core::load_cluster_state(&paths.state)?;
+                let known_hosts = home.join("known_hosts");
+                let auth = up::build_ssh_auth(&cluster_config)?;
+                runtime_block_on(day2::scale_remove_servers(
+                    &cluster_config,
+                    &client,
+                    &mut state,
+                    &paths,
+                    &remove_servers,
+                    auth,
+                    yes,
+                ))?;
+                let _ = known_hosts;
+                Ok(ExitCode::SUCCESS)
+            } else if let Some(count) = add {
                 day2::scale_add(&path, &paths, count, &identity)?;
                 Ok(ExitCode::SUCCESS)
             } else if let Some(node) = remove {
@@ -717,7 +753,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 ))?;
                 Ok(ExitCode::SUCCESS)
             } else {
-                anyhow::bail!("pass --add <n> or --remove <node>");
+                anyhow::bail!("pass --add <n>, --remove <node>, --add-servers or --remove-servers");
             }
         }
         Command::Upgrade {
@@ -763,6 +799,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
                 runtime.block_on(addons_cmd::apply(
                     &config,
+                    cli.state_dir.as_deref(),
                     kubeconfig.as_deref(),
                     context.as_deref(),
                     Duration::from_secs(timeout),

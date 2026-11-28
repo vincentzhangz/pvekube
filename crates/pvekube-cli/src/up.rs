@@ -86,6 +86,8 @@ pub async fn run_up(
 
     // Shared VMID map: filled by CreateVmsPhase, persisted to state after.
     let vmids = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
+    // Addon records: seeded from state, filled by ApplyAddonsPhase.
+    let addons = Arc::new(tokio::sync::Mutex::new(state.addons.clone()));
 
     let phases: Vec<Arc<dyn pvekube_core::Phase>> = vec![
         Arc::new(EnsureTemplatePhase {
@@ -103,10 +105,11 @@ pub async fn run_up(
             ctx: Arc::clone(&context),
             factory: Arc::clone(&factory),
         }),
-        Arc::new(InstallK3sPhase {
-            ctx: Arc::clone(&context),
-            factory: Arc::clone(&factory),
-        }),
+        Arc::new(InstallK3sPhase::new(
+            Arc::clone(&context),
+            Arc::clone(&factory),
+            resolve_s3(&config)?,
+        )),
         Arc::new(JoinAgentsPhase {
             ctx: Arc::clone(&context),
             factory: Arc::clone(&factory),
@@ -115,11 +118,15 @@ pub async fn run_up(
             ctx: Arc::clone(&context),
             factory: Arc::clone(&factory),
         }),
+        Arc::new(ApplyAddonsPhase {
+            ctx: Arc::clone(&context),
+            applied: Arc::clone(&addons),
+        }),
     ];
 
     match run_phases(phases, json_output).await {
         Ok(()) => {
-            persist_state(&mut state, &context, &vmids).await;
+            persist_state(&mut state, &context, &vmids, &addons).await;
             pvekube_core::save_cluster_state(&paths.state, &state)?;
             println!("\ncluster '{}' is up", context.config.cluster.name);
             println!("  kubeconfig: {}", paths.kubeconfig.display());
@@ -133,13 +140,93 @@ pub async fn run_up(
             Ok(())
         }
         Err(error) => {
-            persist_state(&mut state, &context, &vmids).await;
+            persist_state(&mut state, &context, &vmids, &addons).await;
             pvekube_core::save_cluster_state(&paths.state, &state)?;
             Err(anyhow::anyhow!(
                 "{error}\nfix the issue and re-run `pvekube up` to resume"
             ))
         }
     }
+}
+
+/// Resolve the S3 snapshot credentials once per run (env/file/keyring).
+fn resolve_s3(config: &ClusterConfig) -> Result<Option<Arc<pvekube_k3s::params::ResolvedS3>>> {
+    let Some(s3) = &config.k3s.etcd_snapshots.s3 else {
+        return Ok(None);
+    };
+    Ok(Some(Arc::new(pvekube_k3s::params::ResolvedS3 {
+        access_key: crate::secrets::resolve_token_secret(&s3.access_key)?,
+        secret_key: crate::secrets::resolve_token_secret(&s3.secret_key)?,
+    })))
+}
+
+/// Apply the enabled addons once the cluster is up (MetalLB before Istio);
+/// `applied` is seeded with the last recorded state and updated in place.
+pub(crate) struct ApplyAddonsPhase {
+    pub ctx: Arc<ProvisionContext>,
+    pub applied: Arc<tokio::sync::Mutex<BTreeMap<String, pvekube_core::AddonRecord>>>,
+}
+
+#[async_trait::async_trait]
+impl pvekube_core::Phase for ApplyAddonsPhase {
+    fn id(&self) -> pvekube_core::events::PhaseId {
+        "apply-addons"
+    }
+
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(20 * 60)
+    }
+
+    async fn check(&self) -> Result<bool, pvekube_core::PhaseError> {
+        Ok(pvekube_addons::enabled_addons(&self.ctx.config).is_empty())
+    }
+
+    async fn apply(&self, events: &EventBus) -> Result<(), pvekube_core::PhaseError> {
+        let kube = addons_kube(self).await?;
+        let previous = { self.applied.lock().await.clone() };
+        let records = crate::addons_cmd::apply_enabled(
+            &self.ctx.config,
+            &kube,
+            &previous,
+            Duration::from_secs(20 * 60),
+            &|line| {
+                events.publish(PhaseEvent::Log {
+                    phase: "apply-addons",
+                    line: line.to_owned(),
+                });
+            },
+        )
+        .await
+        .map_err(|error| pvekube_core::PhaseError::Retryable(error.to_string()))?;
+        let mut applied = self.applied.lock().await;
+        *applied = records;
+        Ok(())
+    }
+
+    async fn verify(&self) -> Result<(), pvekube_core::PhaseError> {
+        let kube = addons_kube(self).await?;
+        for addon in pvekube_addons::enabled_addons(&self.ctx.config) {
+            addon
+                .verify(&self.ctx.config, kube.as_ref())
+                .await
+                .map_err(|error| pvekube_core::PhaseError::Retryable(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+async fn addons_kube(
+    phase: &ApplyAddonsPhase,
+) -> Result<Arc<dyn pvekube_addons::KubeApplier>, pvekube_core::PhaseError> {
+    let kube = pvekube_addons::KubeClient::from_kubeconfig(Some(&phase.ctx.paths.kubeconfig), None)
+        .await
+        .map_err(|error| {
+            pvekube_core::PhaseError::Retryable(format!(
+                "failed to build a Kubernetes client from {}: {error}",
+                phase.ctx.paths.kubeconfig.display()
+            ))
+        })?;
+    Ok(Arc::new(kube))
 }
 
 /// Record the golden templates this run is responsible for in
@@ -364,6 +451,7 @@ async fn persist_state(
     state: &mut pvekube_core::ClusterState,
     context: &Arc<ProvisionContext>,
     vmids: &tokio::sync::Mutex<BTreeMap<String, (String, u32)>>,
+    addons: &tokio::sync::Mutex<BTreeMap<String, pvekube_core::AddonRecord>>,
 ) {
     let now = pvekube_core::rfc3339_now();
     if let Ok(source) = context.image_source() {
@@ -401,6 +489,7 @@ async fn persist_state(
     for phase in ["ensure-template", "create-vms", "kubeconfig"] {
         state.record_phase(phase, now.clone());
     }
+    state.addons = addons.lock().await.clone();
     state.api_endpoint = context
         .plan
         .servers

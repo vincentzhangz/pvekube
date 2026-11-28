@@ -387,6 +387,10 @@ pub struct EtcdSnapshots {
     pub schedule: String,
     #[serde(default = "default_snapshot_retention")]
     pub retention: u32,
+    /// Off-cluster snapshot upload; the credentials are written to the k3s
+    /// config file on the node, never to the command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3: Option<EtcdS3>,
 }
 
 impl Default for EtcdSnapshots {
@@ -394,8 +398,21 @@ impl Default for EtcdSnapshots {
         Self {
             schedule: default_snapshot_schedule(),
             retention: default_snapshot_retention(),
+            s3: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EtcdS3 {
+    pub bucket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    pub access_key: SecretRef,
+    pub secret_key: SecretRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

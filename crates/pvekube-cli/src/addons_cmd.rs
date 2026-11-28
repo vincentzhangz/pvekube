@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use pvekube_addons::{KubeApplier, KubeClient, apply_addon};
+use pvekube_addons::{KubeApplier, KubeClient};
 
 pub fn list(config: &pvekube_core::ClusterConfig) {
     let (addon, enabled, deps) = ("ADDON", "ENABLED", "DEPENDS ON");
@@ -22,6 +22,7 @@ pub fn list(config: &pvekube_core::ClusterConfig) {
 
 pub async fn apply(
     config: &pvekube_core::ClusterConfig,
+    state_dir: Option<&Path>,
     kubeconfig: Option<&Path>,
     context: Option<&str>,
     timeout: Duration,
@@ -39,22 +40,72 @@ pub async fn apply(
         );
     }
 
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = pvekube_core::ClusterPaths::new(&home, &config.cluster.name)?;
+    let mut state = pvekube_core::load_cluster_state(&paths.state)?;
+
     let kube: std::sync::Arc<dyn KubeApplier> = std::sync::Arc::new(
         KubeClient::from_kubeconfig(kubeconfig, context)
             .await
             .context("failed to build a Kubernetes client")?,
     );
 
-    for addon in &enabled {
-        println!("==> applying {}", addon.id());
-        apply_addon(addon.as_ref(), config, kube.as_ref(), timeout, &|line| {
-            println!("    {line}");
-        })
+    let applied = apply_enabled(config, &kube, &state.addons, timeout, &|line| {
+        println!("    {line}")
+    })
+    .await?;
+
+    state.addons = applied;
+    pvekube_core::save_cluster_state(&paths.state, &state)?;
+    Ok(())
+}
+
+/// Apply every enabled addon in dependency order, recording what landed.
+///
+/// `previous` is what the last successful apply recorded for each addon; the
+/// Istio canary swap needs it, and every other addon ignores it.
+pub(crate) async fn apply_enabled(
+    config: &pvekube_core::ClusterConfig,
+    kube: &std::sync::Arc<dyn KubeApplier>,
+    previous: &std::collections::BTreeMap<String, pvekube_core::AddonRecord>,
+    timeout: Duration,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<std::collections::BTreeMap<String, pvekube_core::AddonRecord>> {
+    let mut applied = std::collections::BTreeMap::new();
+    for addon in pvekube_addons::enabled_addons(config) {
+        log(&format!("applying {}", addon.id()));
+        let rendered = addon
+            .render(config)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let version = rendered
+            .charts
+            .first()
+            .map(|chart| chart.version.clone())
+            .with_context(|| format!("{} renders no charts", addon.id()))?;
+        let revision = (addon.id() == "istio").then(|| pvekube_addons::revision_for(&version));
+        pvekube_addons::apply_addon(
+            addon.as_ref(),
+            config,
+            kube,
+            previous.get(addon.id()),
+            timeout,
+            log,
+        )
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-        println!("==> {}: applied and verified", addon.id());
+        applied.insert(
+            addon.id().to_owned(),
+            pvekube_core::AddonRecord {
+                version,
+                revision,
+                updated_at: pvekube_core::rfc3339_now(),
+            },
+        );
+        log(&format!("{}: applied and verified", addon.id()));
     }
-    Ok(())
+    Ok(applied)
 }
 
 pub async fn status(

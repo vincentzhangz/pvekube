@@ -18,15 +18,18 @@ pub struct AddonState {
 }
 
 /// Apply one addon: render, create charts, wait for `deployed`, apply the
-/// raw manifests (retrying webhook/CRD-not-ready rejections), then verify.
+/// raw manifests (retrying webhook/CRD-not-ready rejections), migrate from
+/// `previous` if the addon needs it, then verify.
 pub async fn apply_addon(
     addon: &dyn Addon,
     config: &pvekube_core::config::ClusterConfig,
-    kube: &dyn KubeApplier,
+    kube: &std::sync::Arc<dyn KubeApplier>,
+    previous: Option<&pvekube_core::AddonRecord>,
     timeout: Duration,
-    on_progress: &dyn Fn(&str),
+    on_progress: &(dyn Fn(&str) + Sync),
 ) -> Result<(), AddonError> {
     let wrap = |message: String| AddonError::for_addon(addon.id(), message);
+    let applier: &dyn KubeApplier = &**kube;
     let RenderedAddon { charts, manifests } =
         addon.render(config).map_err(|error| match error {
             AddonError::Addon { message, .. } => wrap(message),
@@ -38,13 +41,14 @@ pub async fn apply_addon(
             "installing chart {} {} ({})",
             chart.name, chart.version, chart.namespace
         ));
-        kube.apply_yaml(&chart.to_yaml().map_err(|error| wrap(error.to_string()))?)
+        applier
+            .apply_yaml(&chart.to_yaml().map_err(|error| wrap(error.to_string()))?)
             .await
             .map_err(|error| AddonError::Addon {
                 addon: addon.id(),
                 message: error.to_string(),
             })?;
-        wait_chart_deployed(kube, &chart.namespace, &chart.name, timeout)
+        wait_chart_deployed(applier, &chart.namespace, &chart.name, timeout)
             .await
             .map_err(|error| AddonError::Addon {
                 addon: addon.id(),
@@ -53,7 +57,7 @@ pub async fn apply_addon(
     }
 
     for manifest in &manifests {
-        apply_with_webhook_retry(kube, manifest, timeout)
+        apply_with_webhook_retry(applier, manifest, timeout)
             .await
             .map_err(|error| AddonError::Addon {
                 addon: addon.id(),
@@ -61,7 +65,15 @@ pub async fn apply_addon(
             })?;
     }
 
-    addon.verify(config, kube).await
+    addon
+        .converge(config, kube, previous, timeout)
+        .await
+        .map_err(|error| AddonError::Addon {
+            addon: addon.id(),
+            message: error.to_string(),
+        })?;
+
+    addon.verify(config, applier).await
 }
 
 /// Collect the current state of one addon for `addons status`.
@@ -192,6 +204,27 @@ mod tests {
             Ok(true)
         }
 
+        async fn deployment_exists(
+            &self,
+            _namespace: &str,
+            _name: &str,
+        ) -> Result<bool, AddonError> {
+            Ok(false)
+        }
+
+        async fn delete_helm_chart(&self, _namespace: &str, _name: &str) -> Result<(), AddonError> {
+            Ok(())
+        }
+
+        async fn patch_namespace(
+            &self,
+            _name: &str,
+            _labels: &[(String, String)],
+            _remove: &[&str],
+        ) -> Result<(), AddonError> {
+            Ok(())
+        }
+
         async fn service_ingress_ips(
             &self,
             _namespace: &str,
@@ -256,15 +289,16 @@ mod tests {
 
     #[tokio::test]
     async fn apply_waits_for_chart_and_retries_webhook_errors() {
-        let kube = ScriptedKube {
+        let kube: std::sync::Arc<dyn KubeApplier> = std::sync::Arc::new(ScriptedKube {
             apply_failures: AtomicU32::new(1),
-        };
+        });
         let config = crate::tests::minimal_config();
         let progress: Vec<String> = Vec::new();
         apply_addon(
             &FastAddon,
             &config,
             &kube,
+            None,
             Duration::from_secs(5),
             &|line| {
                 let _ = line;
@@ -273,5 +307,77 @@ mod tests {
         .await
         .expect("apply");
         let _ = progress;
+    }
+
+    /// Records the order of the migration hooks `apply_addon` drives.
+    struct ConvergingAddon {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Addon for ConvergingAddon {
+        fn id(&self) -> &'static str {
+            "converging"
+        }
+        fn enabled(&self, _config: &pvekube_core::config::ClusterConfig) -> bool {
+            true
+        }
+        fn render(
+            &self,
+            _config: &pvekube_core::config::ClusterConfig,
+        ) -> Result<RenderedAddon, AddonError> {
+            Ok(RenderedAddon::default())
+        }
+        async fn converge(
+            &self,
+            _config: &pvekube_core::config::ClusterConfig,
+            _kube: &std::sync::Arc<dyn KubeApplier>,
+            previous: Option<&pvekube_core::AddonRecord>,
+            _timeout: Duration,
+        ) -> Result<(), AddonError> {
+            let seen = previous
+                .map(|record| record.version.as_str())
+                .unwrap_or("-");
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(format!("converge:{seen}"));
+            Ok(())
+        }
+        async fn verify(
+            &self,
+            _config: &pvekube_core::config::ClusterConfig,
+            _kube: &dyn KubeApplier,
+        ) -> Result<(), AddonError> {
+            self.calls.lock().expect("lock").push("verify".to_owned());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn converge_runs_between_manifests_and_verify_with_previous() {
+        let kube: std::sync::Arc<dyn KubeApplier> = std::sync::Arc::new(ScriptedKube::default());
+        let addon = ConvergingAddon {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let previous = pvekube_core::AddonRecord {
+            version: "1.31.0".to_owned(),
+            revision: Some("1-31-0".to_owned()),
+            updated_at: "2026-11-28T00:00:00Z".to_owned(),
+        };
+        apply_addon(
+            &addon,
+            &crate::tests::minimal_config(),
+            &kube,
+            Some(&previous),
+            Duration::from_secs(5),
+            &|_line| {},
+        )
+        .await
+        .expect("apply");
+        assert_eq!(
+            *addon.calls.lock().expect("lock"),
+            ["converge:1.31.0".to_owned(), "verify".to_owned()]
+        );
     }
 }

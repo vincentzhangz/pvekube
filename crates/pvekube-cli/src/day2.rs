@@ -11,7 +11,7 @@ use secrecy::SecretString;
 use serde_json::json;
 
 use pvekube_core::config::{ClusterConfig, SecretRef};
-use pvekube_core::plan::{ClusterPlan, NodeRole};
+use pvekube_core::plan::ClusterPlan;
 use pvekube_core::state::ClusterPaths;
 use pvekube_proxmox::{ProxmoxApi, ProxmoxClient};
 
@@ -65,6 +65,8 @@ pub async fn down(
     state: &pvekube_core::ClusterState,
     include_template: bool,
     yes: bool,
+    orphans: bool,
+    dry_run: bool,
 ) -> Result<()> {
     let mut targets: Vec<(String, u32)> = Vec::new();
     for record in state.nodes.values() {
@@ -79,7 +81,37 @@ pub async fn down(
             }
         }
     }
-    if targets.is_empty() {
+
+    // `--orphans` adds VMs that carry this cluster's tags but are not in
+    // state (state lost, or a half-finished run).
+    let mut strays = Vec::new();
+    if orphans {
+        let listed = client
+            .list_cluster_vms()
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        strays = down_orphans(&listed, state, &config.cluster.name, include_template);
+        if !strays.is_empty() {
+            println!(
+                "orphan VMs (tagged pvekube, cluster={}):",
+                config.cluster.name
+            );
+            for vm in &strays {
+                println!("  {:<24} vmid {} on {}", vm.name, vm.vmid, vm.node);
+            }
+        }
+        let found: std::collections::BTreeSet<u32> = listed.iter().map(|vm| vm.vmid).collect();
+        let missing: Vec<u32> = targets
+            .iter()
+            .map(|(_, vmid)| *vmid)
+            .filter(|vmid| !found.contains(vmid))
+            .collect();
+        if !missing.is_empty() {
+            println!("recorded but not present in Proxmox: {missing:?}");
+        }
+    }
+
+    if targets.is_empty() && strays.is_empty() {
         println!(
             "no VMs recorded for cluster '{}'; nothing to do",
             config.cluster.name
@@ -87,11 +119,19 @@ pub async fn down(
         return Ok(());
     }
     if !yes {
-        println!("this will DESTROY the following VMs:");
-        for (node, vmid) in &targets {
-            println!("  {node}: vmid {vmid}");
+        if !dry_run {
+            println!("this will DESTROY the following VMs:");
+            for (node, vmid) in &targets {
+                println!("  {node}: vmid {vmid}");
+            }
+            for vm in &strays {
+                println!("  {}: vmid {}", vm.node, vm.vmid);
+            }
         }
         anyhow::bail!("pass --yes to confirm");
+    }
+    if dry_run {
+        return Ok(());
     }
     for (node, vmid) in &targets {
         println!("==> destroying {node}: vmid {vmid}");
@@ -107,8 +147,52 @@ pub async fn down(
             .await
             .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
+    for vm in &strays {
+        println!(
+            "==> destroying orphan {} (vmid {} on {})",
+            vm.name, vm.vmid, vm.node
+        );
+        if let Ok(upid) = client.stop_qemu(&vm.node, vm.vmid).await {
+            let _ = client.wait_task(&upid, Duration::from_secs(300)).await;
+        }
+        let upid = client
+            .delete_qemu(&vm.node, vm.vmid)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        client
+            .wait_task(&upid, Duration::from_secs(300))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
     println!("done");
     Ok(())
+}
+
+/// VMs tagged for this cluster (and `pvekube`) that state does not know
+/// about; golden templates count only with `include_templates`.
+pub(crate) fn down_orphans(
+    listed: &[pvekube_proxmox::types::ClusterVm],
+    state: &pvekube_core::ClusterState,
+    cluster: &str,
+    include_templates: bool,
+) -> Vec<pvekube_proxmox::types::ClusterVm> {
+    let recorded: std::collections::BTreeSet<u32> = state
+        .nodes
+        .values()
+        .map(|record| record.vmid)
+        .chain(state.templates.values().map(|record| record.vmid))
+        .collect();
+    let cluster_tag = format!("cluster={cluster}");
+    listed
+        .iter()
+        .filter(|vm| vm.tags.iter().any(|tag| tag == "pvekube"))
+        .filter(|vm| vm.tags.iter().any(|tag| tag == &cluster_tag))
+        .filter(|vm| !recorded.contains(&vm.vmid))
+        .filter(|vm| {
+            include_templates || !(vm.template || vm.tags.iter().any(|tag| tag == "role=template"))
+        })
+        .cloned()
+        .collect()
 }
 
 /// `down --purge-credentials`: delete the token, both ACLs, the user, and the
@@ -240,6 +324,336 @@ pub fn scale_add(
         config_path.display()
     );
     Ok(())
+}
+
+/// Parse one `--add-servers` spec:
+/// `name=…,ip=…[,proxmoxNode=…][,cpu=…][,memoryMiB=…][,diskGiB=…]`.
+pub fn parse_server_spec(spec: &str) -> Result<pvekube_core::config::ServerNode, String> {
+    use pvekube_core::config::ServerNode;
+
+    let mut name = String::new();
+    let mut ip: Option<ipnet::IpNet> = None;
+    let mut node = ServerNode {
+        name: String::new(),
+        ip: "0.0.0.0/32".parse().expect("valid placeholder"),
+        dns: None,
+        proxmox_node: None,
+        cpu: None,
+        memory_mib: None,
+        disk_gib: None,
+        vmid: None,
+    };
+    for part in spec.split(',') {
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!("expected key=value, found {part:?}"));
+        };
+        let value = value.trim();
+        match key.trim() {
+            "name" => name = value.to_owned(),
+            "ip" => {
+                ip = Some(
+                    value
+                        .parse()
+                        .map_err(|error| format!("invalid ip {value:?}: {error}"))?,
+                )
+            }
+            "proxmoxNode" => node.proxmox_node = Some(value.to_owned()),
+            "cpu" => {
+                node.cpu = Some(
+                    value
+                        .parse()
+                        .map_err(|error| format!("invalid cpu {value:?}: {error}"))?,
+                )
+            }
+            "memoryMiB" => {
+                node.memory_mib = Some(
+                    value
+                        .parse()
+                        .map_err(|error| format!("invalid memoryMiB {value:?}: {error}"))?,
+                )
+            }
+            "diskGiB" => {
+                node.disk_gib = Some(
+                    value
+                        .parse()
+                        .map_err(|error| format!("invalid diskGiB {value:?}: {error}"))?,
+                )
+            }
+            other => {
+                return Err(format!(
+                    "unknown key {other:?}; accepted: name, ip, proxmoxNode, cpu, memoryMiB, diskGiB"
+                ));
+            }
+        }
+    }
+    if name.is_empty() {
+        return Err("name=… is required".to_owned());
+    }
+    let Some(ip) = ip else {
+        return Err("ip=… is required".to_owned());
+    };
+    node.name = name;
+    node.ip = ip;
+    Ok(node)
+}
+
+/// Odd server count is a hard requirement of embedded etcd.
+fn check_server_count(total: usize) -> Result<()> {
+    if total == 0 || total.is_multiple_of(2) {
+        bail!("server count must stay odd (1, 3, 5, …); it would be {total}");
+    }
+    Ok(())
+}
+
+/// `pvekube scale --add-servers`: append server nodes, validate the candidate
+/// config, and write it (the VMs themselves are created by `up`).
+pub fn scale_add_servers(
+    config_path: &Path,
+    paths: &ClusterPaths,
+    specs: &[String],
+    identity: &pvekube_core::WriterIdentity,
+) -> Result<()> {
+    let mut config = pvekube_core::from_path(config_path)
+        .with_context(|| format!("failed to load {}", config_path.display()))?;
+    let mut added = Vec::new();
+    for spec in specs {
+        let node = parse_server_spec(spec)
+            .map_err(|error| anyhow::anyhow!("--add-servers {spec:?}: {error}"))?;
+        if config
+            .servers
+            .nodes
+            .iter()
+            .chain(added.iter())
+            .any(|existing| existing.name == node.name)
+        {
+            bail!("a server named {:?} already exists", node.name);
+        }
+        added.push(node);
+    }
+    if added.is_empty() {
+        bail!("--add-servers needs at least one spec");
+    }
+    let before = config.servers.nodes.len();
+    config.servers.nodes.extend(added.iter().cloned());
+    check_server_count(config.servers.nodes.len())?;
+
+    let report = pvekube_core::validate(&config);
+    if !report.is_ok() {
+        eprintln!("{report}");
+        bail!("the resulting config has validation errors; nothing was written");
+    }
+    let written =
+        pvekube_core::write_cluster_config(config_path, &paths.history_dir, &mut config, identity)?;
+    for node in &added {
+        println!("server {} ({}) added", node.name, node.ip);
+    }
+    println!("servers: {before} → {}", before + added.len());
+    println!("config hash: {}", written.content_hash);
+    println!(
+        "run `pvekube plan -c {}` to preview, then `pvekube up -c {}` to create them",
+        config_path.display(),
+        config_path.display()
+    );
+    Ok(())
+}
+
+/// `pvekube scale --remove-servers`: retire etcd members and destroy their
+/// VMs, leaving an odd-sized cluster behind.
+pub async fn scale_remove_servers(
+    config: &ClusterConfig,
+    client: &Arc<dyn ProxmoxApi>,
+    state: &mut pvekube_core::ClusterState,
+    paths: &ClusterPaths,
+    names: &[String],
+    auth: pvekube_ssh::SshAuth,
+    yes: bool,
+) -> Result<()> {
+    if names.is_empty() {
+        bail!("--remove-servers needs at least one node name");
+    }
+    let plan = pvekube_core::build_plan(config, &state.agent_assignments())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    for name in names {
+        if !config.servers.nodes.iter().any(|node| &node.name == name) {
+            bail!("server {name} is not listed in servers.nodes");
+        }
+    }
+    let remaining = config.servers.nodes.len() - names.len();
+    check_server_count(remaining)?;
+
+    let survivors: Vec<&pvekube_core::ResolvedNode> = plan
+        .servers
+        .iter()
+        .filter(|node| !names.contains(&node.name))
+        .collect();
+    let survivor = *survivors
+        .first()
+        .context("no server survives the removal")?;
+
+    let factory: Arc<dyn pvekube_k3s::phases::SshSessionFactory> =
+        Arc::new(pvekube_k3s::phases::RusshSessionFactory {
+            user: config.ssh.user.clone(),
+            auth,
+            known_hosts: pvekube_ssh::KnownHosts::at(pvekube_core::home_dir().join("known_hosts")),
+            connect_timeout: Duration::from_secs(15),
+        });
+    let survivor_session = factory
+        .connect(survivor)
+        .await
+        .map_err(|error| anyhow::anyhow!("ssh to {} failed: {error}", survivor.name))?;
+
+    // Refuse to shrink an unhealthy etcd: losing a member then is data loss.
+    let health = survivor_session
+        .exec(pvekube_k3s::params::ETCD_HEALTH_COMMAND)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if !health.success() {
+        bail!(
+            "etcd is not healthy on {}; fix the cluster first\n  {}\n  {}",
+            survivor.name,
+            pvekube_k3s::params::ETCD_HEALTH_COMMAND,
+            health.stderr.trim()
+        );
+    }
+
+    println!(
+        "this will retire {} and destroy their VMs:",
+        names.join(", ")
+    );
+    for name in names {
+        let node = plan
+            .servers
+            .iter()
+            .find(|node| &node.name == name)
+            .with_context(|| format!("server {name} resolves to no node"))?;
+        println!("  {name} ({})", node.ip.addr());
+    }
+    if !yes {
+        bail!("pass --yes to proceed");
+    }
+
+    for name in names {
+        let node = plan
+            .servers
+            .iter()
+            .find(|node| &node.name == name)
+            .with_context(|| format!("server {name} resolves to no node"))?
+            .clone();
+        println!("==> retiring {}", node.name);
+        let session = factory
+            .connect(&node)
+            .await
+            .map_err(|error| anyhow::anyhow!("ssh to {} failed: {error}", node.name))?;
+        run_checked(&*session, "sudo -n systemctl stop k3s").await?;
+        run_checked(&*session, "sudo -n systemctl disable k3s").await?;
+
+        let listing = run_checked(
+            &*survivor_session,
+            pvekube_k3s::params::ETCD_MEMBER_LIST_JSON,
+        )
+        .await?;
+        let member = etcd_member_id(&listing, &node.name)?;
+        println!("==> removing etcd member {member} ({})", node.name);
+        run_checked(
+            &*survivor_session,
+            &pvekube_k3s::params::etcd_member_remove_command(&member),
+        )
+        .await?;
+        run_checked(
+            &*survivor_session,
+            &format!("sudo -n k3s kubectl delete node {}", node.name),
+        )
+        .await?;
+
+        let Some(record) = state.nodes.get(&node.name).cloned() else {
+            println!("warn {} has no recorded VM; nothing to destroy", node.name);
+            continue;
+        };
+        println!("==> destroying vmid {}", record.vmid);
+        if let Ok(upid) = client.stop_qemu(&record.proxmox_node, record.vmid).await {
+            let _ = client.wait_task(&upid, Duration::from_secs(300)).await;
+        }
+        let upid = client
+            .delete_qemu(&record.proxmox_node, record.vmid)
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        client
+            .wait_task(&upid, Duration::from_secs(300))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        state.nodes.remove(&node.name);
+    }
+
+    let mut updated = config.clone();
+    updated
+        .servers
+        .nodes
+        .retain(|node| !names.contains(&node.name));
+    let identity = pvekube_core::WriterIdentity {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        commit: option_env!("PVEKUBE_GIT_COMMIT").map(str::to_owned),
+    };
+    let written = pvekube_core::write_cluster_config(
+        &paths.config,
+        &paths.history_dir,
+        &mut updated,
+        &identity,
+    )?;
+    pvekube_core::save_cluster_state(&paths.state, state)?;
+    println!(
+        "servers: {} → {remaining}; config hash {}",
+        config.servers.nodes.len(),
+        written.content_hash
+    );
+
+    let health = survivor_session
+        .exec(pvekube_k3s::params::ETCD_HEALTH_COMMAND)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if health.success() {
+        println!("etcd is healthy after the removal");
+    } else {
+        println!(
+            "warn etcd health after the removal: {}",
+            health.stderr.trim()
+        );
+    }
+    Ok(())
+}
+
+/// etcd member id of a named member from `etcdctl member list -w json`.
+fn etcd_member_id(listing: &str, node_name: &str) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_str(listing)
+        .with_context(|| format!("etcdctl member list returned invalid JSON: {listing}"))?;
+    let members = value
+        .get("members")
+        .and_then(|members| members.as_array())
+        .context("etcdctl member list returned no members")?;
+    let member = members
+        .iter()
+        .find(|member| member.get("name").and_then(|name| name.as_str()) == Some(node_name))
+        .with_context(|| format!("{node_name} is not an etcd member"))?;
+    match member.get("id") {
+        Some(serde_json::Value::Number(id)) => Ok(id.to_string()),
+        Some(serde_json::Value::String(id)) => Ok(id.clone()),
+        other => bail!("etcd member has an unusable id: {other:?}"),
+    }
+}
+
+/// Run a command on a node and fail with its stderr when it does not succeed.
+async fn run_checked(session: &dyn pvekube_ssh::RemoteExec, command: &str) -> Result<String> {
+    let output = session
+        .exec(command)
+        .await
+        .map_err(|error| anyhow::anyhow!("ssh exec failed ({command}): {error}"))?;
+    if !output.success() {
+        bail!(
+            "command failed ({}): {command}\n{}",
+            output.exit_code,
+            output.stderr.trim()
+        );
+    }
+    Ok(output.stdout)
 }
 
 /// `pvekube scale --remove NAME`: drain the agent and destroy its VM.
@@ -765,8 +1179,8 @@ pub fn ssh_to_node(config: &ClusterConfig, node_name: &str) -> Result<()> {
     }
 }
 
-/// `pvekube upgrade`: sequentially drain, re-install the pinned k3s
-/// binary, and restart each node (server-first, then agents).
+/// `pvekube upgrade`: pre-flight the cluster, then roll the pinned k3s
+/// binary out server-first, waiting for Ready and etcd health between nodes.
 pub async fn upgrade(
     config: &ClusterConfig,
     paths: &ClusterPaths,
@@ -785,14 +1199,15 @@ pub async fn upgrade(
         .unwrap_or_default();
     let plan = pvekube_core::build_plan(config, &existing_agents)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let version = &config.cluster.k3s_version;
+    let version = config.cluster.k3s_version.clone();
     let arch = config.os.arch;
-    let download = pvekube_k3s::params::k3s_download_url(version, arch);
+    let download = pvekube_k3s::params::k3s_download_url(&version, arch);
     let checksums = format!(
         "https://github.com/k3s-io/k3s/releases/download/{version}/{}",
         pvekube_k3s::params::k3s_checksum_asset(arch)
     );
     let asset = pvekube_k3s::params::k3s_asset_name(arch);
+    let install = pvekube_k3s::params::k3s_install_commands(config, &download, &checksums, asset);
 
     let factory: Arc<dyn pvekube_k3s::phases::SshSessionFactory> =
         Arc::new(pvekube_k3s::phases::RusshSessionFactory {
@@ -802,56 +1217,313 @@ pub async fn upgrade(
             connect_timeout: Duration::from_secs(15),
         });
 
-    let nodes: Vec<&pvekube_core::ResolvedNode> =
-        plan.servers.iter().chain(plan.agents.iter()).collect();
-    for node in nodes {
-        println!("==> upgrading {} to {version}", node.name);
-        let session = factory
-            .connect(node)
+    let seed = plan
+        .servers
+        .first()
+        .context("no servers in the plan")?
+        .clone();
+    let seed_session = factory
+        .connect(&seed)
+        .await
+        .map_err(|error| anyhow::anyhow!("ssh to {} failed: {error}", seed.name))?;
+
+    // Pre-flight: a roll must start from a healthy, uniform cluster.
+    let installed = upgrade_preflight(&factory, &plan, &*seed_session).await?;
+    check_upgrade_path(&installed, &version)?;
+    println!("pre-flight ok: {installed} → {version}");
+
+    let wait = Duration::from_secs(15 * 60);
+    for node in &plan.servers {
+        println!("==> upgrading server {} to {version}", node.name);
+        upgrade_node(&factory, node, &install, &*seed_session, &wait, true)
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        // Drain (agents only; the API moves off servers via the VIP).
-        let is_server = node.role == NodeRole::Server;
-        if !is_server {
-            let drain = pvekube_k3s::params::k3s_node_ready_command(&node.name);
-            let _ = drain;
-            let _ = session
-                .exec(&format!(
-                    "sudo -n k3s kubectl drain {} --ignore-daemonsets --delete-emptydir-data --force",
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "server {} failed: {error:#}\nfix the cause and re-run `pvekube upgrade` \
+                     (per-node steps are idempotent)",
                     node.name
-                ))
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-        }
-        for command in
-            pvekube_k3s::params::k3s_install_commands(config, &download, &checksums, asset)
-        {
-            let output = session
-                .exec(&command)
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            if !output.success() {
-                bail!("{} failed: {}", command, output.stderr);
-            }
-        }
-        let restart = session
-            .exec("sudo -n systemctl restart k3s")
+                )
+            })?;
+        println!("==> {} upgraded", node.name);
+    }
+    for node in &plan.agents {
+        println!("==> upgrading agent {} to {version}", node.name);
+        upgrade_node(&factory, node, &install, &*seed_session, &wait, false)
             .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        if !restart.success() {
-            bail!("restart failed: {}", restart.stderr);
-        }
-        if !is_server {
-            let uncordon = session
-                .exec(&format!("sudo -n k3s kubectl uncordon {}", node.name))
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            if !uncordon.success() {
-                bail!("uncordon failed: {}", uncordon.stderr);
-            }
-        }
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "agent {} failed: {error:#}\nfix the cause and re-run `pvekube upgrade` \
+                     (per-node steps are idempotent)",
+                    node.name
+                )
+            })?;
         println!("==> {} upgraded", node.name);
     }
     println!("rolling upgrade complete");
     Ok(())
+}
+
+/// Every node Ready, etcd healthy, and one uniform installed k3s version;
+/// returns that version.
+async fn upgrade_preflight(
+    factory: &Arc<dyn pvekube_k3s::phases::SshSessionFactory>,
+    plan: &pvekube_core::ClusterPlan,
+    seed: &dyn pvekube_ssh::RemoteExec,
+) -> Result<String> {
+    let nodes = run_checked(seed, "sudo -n k3s kubectl get nodes").await?;
+    for node in plan.nodes() {
+        let ready = nodes.lines().any(|line| {
+            line.split_whitespace().next() == Some(node.name.as_str()) && line.contains(" Ready ")
+        });
+        if !ready {
+            bail!("node {} is not Ready:\n{nodes}", node.name);
+        }
+    }
+    let health = run_checked(seed, pvekube_k3s::params::ETCD_HEALTH_COMMAND).await?;
+    if !health.to_ascii_lowercase().contains("ok") {
+        bail!("etcd is not healthy: {health}");
+    }
+
+    let mut installed: Option<(String, String)> = None;
+    for node in plan.nodes() {
+        let session = factory
+            .connect(node)
+            .await
+            .map_err(|error| anyhow::anyhow!("ssh to {} failed: {error}", node.name))?;
+        let version = run_checked(&*session, "sudo -n cat /var/lib/rancher/k3s/version").await?;
+        let version = version.trim().to_owned();
+        match &installed {
+            Some((first_node, first_version)) if *first_version != version => bail!(
+                "nodes run different k3s versions ({first_node}: {first_version}, {}: {version}); \
+                 finish that upgrade or repair the node first",
+                node.name
+            ),
+            Some(_) => {}
+            None => installed = Some((node.name.clone(), version)),
+        }
+    }
+    installed
+        .map(|(_, version)| version)
+        .context("no nodes in the plan")
+}
+
+/// Upgrade one node: drain (agents), install, restart, wait Ready, and check
+/// etcd (servers) or uncordon (agents).
+async fn upgrade_node(
+    factory: &Arc<dyn pvekube_k3s::phases::SshSessionFactory>,
+    node: &pvekube_core::ResolvedNode,
+    install: &[String],
+    seed: &dyn pvekube_ssh::RemoteExec,
+    wait: &Duration,
+    is_server: bool,
+) -> Result<()> {
+    let session = factory
+        .connect(node)
+        .await
+        .map_err(|error| anyhow::anyhow!("ssh to {} failed: {error}", node.name))?;
+    if !is_server {
+        run_checked(
+            seed,
+            &format!(
+                "sudo -n k3s kubectl drain {} --ignore-daemonsets --delete-emptydir-data --force",
+                node.name
+            ),
+        )
+        .await?;
+    }
+    for command in install {
+        run_checked(&*session, command).await?;
+    }
+    run_checked(&*session, "sudo -n systemctl restart k3s").await?;
+    pvekube_k3s::phases::wait_node_ready(seed, &node.name, *wait)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if is_server {
+        run_checked(seed, pvekube_k3s::params::ETCD_HEALTH_COMMAND).await?;
+    } else {
+        run_checked(
+            &*session,
+            &format!("sudo -n k3s kubectl uncordon {}", node.name),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// `v1.37.2+k3s1` → `(1, 37, 2)`.
+fn k3s_version_parts(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version.trim().trim_start_matches('v');
+    let core = core.split('+').next()?;
+    let mut parts = core.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+/// k3s upgrades go one minor at a time, never down; enforced before any node
+/// is touched.
+fn check_upgrade_path(current: &str, target: &str) -> Result<()> {
+    let current = k3s_version_parts(current)
+        .with_context(|| format!("installed k3s version {current:?} is not vX.Y.Z"))?;
+    let target = k3s_version_parts(target)
+        .with_context(|| format!("target k3s version {target:?} is not vX.Y.Z"))?;
+    if target < current {
+        bail!("downgrades are not supported (current {current:?}, target {target:?})");
+    }
+    if target.0 != current.0 || target.1 - current.1 > 1 {
+        bail!(
+            "k3s upgrades go one minor at a time (current {current:?}, target {target:?}); \
+             downgrades are not supported"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvekube_proxmox::types::ClusterVm;
+
+    #[test]
+    fn server_specs_parse_every_field() {
+        let node = parse_server_spec(
+            "name=k3s-server-4,ip=192.168.10.14/24,proxmoxNode=pve2,cpu=4,memoryMiB=8192,diskGiB=40",
+        )
+        .expect("spec");
+        assert_eq!(node.name, "k3s-server-4");
+        assert_eq!(node.ip.to_string(), "192.168.10.14/24");
+        assert_eq!(node.proxmox_node.as_deref(), Some("pve2"));
+        assert_eq!(node.cpu, Some(4));
+        assert_eq!(node.memory_mib, Some(8192));
+        assert_eq!(node.disk_gib, Some(40));
+    }
+
+    #[test]
+    fn server_specs_reject_unknown_keys_and_missing_fields() {
+        let error = parse_server_spec("name=x,ip=10.0.0.1/24,vmid=5").expect_err("unknown key");
+        assert!(error.contains("unknown key"), "{error}");
+        assert!(error.contains("memoryMiB"), "{error}");
+        let error = parse_server_spec("ip=10.0.0.1/24").expect_err("missing name");
+        assert!(error.contains("name="), "{error}");
+        let error = parse_server_spec("name=x").expect_err("missing ip");
+        assert!(error.contains("ip="), "{error}");
+        assert!(parse_server_spec("name=x,ip=not-an-ip").is_err());
+    }
+
+    #[test]
+    fn server_counts_must_be_odd() {
+        assert!(check_server_count(1).is_ok());
+        assert!(check_server_count(3).is_ok());
+        assert!(check_server_count(5).is_ok());
+        assert!(check_server_count(0).is_err());
+        assert!(check_server_count(2).is_err());
+        assert!(check_server_count(4).is_err());
+    }
+
+    fn vm(vmid: u32, name: &str, tags: &[&str], template: bool) -> ClusterVm {
+        ClusterVm {
+            vmid,
+            name: name.to_owned(),
+            node: "pve1".to_owned(),
+            template,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn orphans_are_tag_matched_and_state_is_respected() {
+        let mut state = pvekube_core::ClusterState::default();
+        state.nodes.insert(
+            "k3s-server-1".to_owned(),
+            pvekube_core::NodeRecord {
+                vmid: 101,
+                ip: "192.168.10.11".parse().expect("ip"),
+                proxmox_node: "pve1".to_owned(),
+            },
+        );
+        state.templates.insert(
+            "pve1".to_owned(),
+            pvekube_core::TemplateRecord {
+                vmid: 9000,
+                image_checksum: "a".repeat(64),
+                created_at: "2026-11-28T00:00:00Z".to_owned(),
+            },
+        );
+
+        let listed = vec![
+            vm(
+                101,
+                "k3s-server-1",
+                &["pvekube", "cluster=lab", "role=server"],
+                false,
+            ),
+            // Recorded template: not an orphan.
+            vm(
+                9000,
+                "pvekube-template-debian",
+                &["pvekube", "role=template"],
+                true,
+            ),
+            // Unrecorded template: only with --include-template.
+            vm(
+                9001,
+                "pvekube-template-extra",
+                &["pvekube", "cluster=lab", "role=template"],
+                true,
+            ),
+            // Another cluster's VM: ignored.
+            vm(200, "other", &["pvekube", "cluster=other"], false),
+            // Untagged VM: ignored.
+            vm(201, "plain", &[], false),
+            // The real orphan.
+            vm(
+                150,
+                "leftover",
+                &["pvekube", "cluster=lab", "role=agent"],
+                false,
+            ),
+        ];
+
+        let found = down_orphans(&listed, &state, "lab", false);
+        let vmids: Vec<u32> = found.iter().map(|vm| vm.vmid).collect();
+        assert_eq!(vmids, [150]);
+
+        let with_templates = down_orphans(&listed, &state, "lab", true);
+        let vmids: Vec<u32> = with_templates.iter().map(|vm| vm.vmid).collect();
+        assert_eq!(vmids, [9001, 150]);
+    }
+
+    #[test]
+    fn upgrade_path_table() {
+        assert!(check_upgrade_path("v1.36.2+k3s1", "v1.37.2+k3s1").is_ok());
+        assert!(check_upgrade_path("v1.37.2+k3s1", "v1.37.3+k3s1").is_ok());
+        assert!(check_upgrade_path("v1.37.2+k3s1", "v1.37.2+k3s1").is_ok());
+        let skip = check_upgrade_path("v1.35.1+k3s1", "v1.37.2+k3s1").expect_err("two minors");
+        assert!(skip.to_string().contains("one minor at a time"), "{skip}");
+        let down = check_upgrade_path("v1.37.2+k3s1", "v1.36.6+k3s1").expect_err("downgrade");
+        assert!(down.to_string().contains("downgrades"), "{down}");
+        let major = check_upgrade_path("v1.37.2+k3s1", "v2.0.0+k3s1").expect_err("major");
+        assert!(major.to_string().contains("one minor at a time"), "{major}");
+        assert!(check_upgrade_path("not-a-version", "v1.37.2+k3s1").is_err());
+    }
+
+    #[test]
+    fn etcd_member_lookup_reads_the_json_listing() {
+        let listing = r#"{"members":[
+            {"id":1234567890,"name":"k3s-server-1"},
+            {"id":9876543210,"name":"k3s-server-2"}
+        ]}"#;
+        assert_eq!(
+            etcd_member_id(listing, "k3s-server-2").expect("member"),
+            "9876543210"
+        );
+        let missing = etcd_member_id(listing, "k3s-server-9").expect_err("missing");
+        assert!(
+            missing.to_string().contains("not an etcd member"),
+            "{missing}"
+        );
+        assert!(etcd_member_id("not json", "k3s-server-1").is_err());
+    }
 }

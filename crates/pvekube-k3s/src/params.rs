@@ -213,6 +213,16 @@ pub fn k3s_server_args(
     for disabled in &config.k3s.disable {
         args.push(format!("--disable={disabled}"));
     }
+    // Schedule and retention stay unit arguments (not the config file) so
+    // `systemctl cat k3s` shows them without revealing any credential.
+    args.push(format!(
+        "--etcd-snapshot-schedule-cron={}",
+        config.k3s.etcd_snapshots.schedule
+    ));
+    args.push(format!(
+        "--etcd-snapshot-retention={}",
+        config.k3s.etcd_snapshots.retention
+    ));
     args
 }
 
@@ -294,6 +304,61 @@ pub fn k3s_node_ready_command(node_name: &str) -> String {
 
 /// Fetch the cluster join token from the first server.
 pub const K3S_TOKEN_COMMAND: &str = "sudo -n cat /var/lib/rancher/k3s/server/token";
+
+/// k3s server config file (`--config` default): S3 snapshot credentials and
+/// anything else that must not appear in `ps` output. Written `0600`.
+pub const K3S_CONFIG_PATH: &str = "/etc/rancher/k3s/config.yaml";
+
+/// Embedded-etcd health probe: the gate before destructive scaling or
+/// upgrades.
+pub const ETCD_HEALTH_COMMAND: &str = "sudo -n k3s kubectl get --raw /healthz/etcd";
+
+/// `etcdctl` member listing as JSON, parsed to map node names to member ids.
+pub const ETCD_MEMBER_LIST_JSON: &str = "sudo -n k3s etcdctl member list -w json";
+
+/// Remove one etcd member by id (run on a remaining server).
+pub fn etcd_member_remove_command(member_id: &str) -> String {
+    format!("sudo -n k3s etcdctl member remove {member_id}")
+}
+
+/// S3 credentials resolved from the config's `SecretRef`s. Resolution lives
+/// in the CLI (env/file/keyring); this crate only renders the values.
+pub struct ResolvedS3 {
+    pub access_key: secrecy::SecretString,
+    pub secret_key: secrecy::SecretString,
+}
+
+/// k3s server config file contents when S3 snapshots are configured; `None`
+/// when they are not (or when the caller resolved no credentials).
+///
+/// The file carries the credentials, the schedule and retention stay unit
+/// arguments ([`k3s_server_args`]) so `systemctl cat k3s` never shows a
+/// secret and the operator can still see the schedule.
+pub fn k3s_server_config_yaml(config: &ClusterConfig, s3: Option<&ResolvedS3>) -> Option<String> {
+    use secrecy::ExposeSecret as _;
+
+    let s3 = s3?;
+    let configured = config.k3s.etcd_snapshots.s3.as_ref()?;
+    let mut mapping = serde_yaml_ng::Mapping::new();
+    let mut set = |key: &str, value: &str| {
+        mapping.insert(
+            serde_yaml_ng::Value::String(key.to_owned()),
+            serde_yaml_ng::Value::String(value.to_owned()),
+        );
+    };
+    set("etcd-s3", "true");
+    set("etcd-s3-bucket", &configured.bucket);
+    if let Some(endpoint) = &configured.endpoint {
+        set("etcd-s3-endpoint", endpoint);
+    }
+    if let Some(region) = &configured.region {
+        set("etcd-s3-region", region);
+    }
+    set("etcd-s3-access-key", s3.access_key.expose_secret());
+    set("etcd-s3-secret-key", s3.secret_key.expose_secret());
+    set("etcd-s3-skip-ssl-verify", "false");
+    serde_yaml_ng::to_string(&mapping).ok()
+}
 
 /// Marker written after OS prep so re-runs skip it.
 pub const OS_PREP_MARKER: &str = "/var/lib/pvekube/os-prep-complete";
@@ -627,6 +692,63 @@ mod tests {
     }
 
     #[test]
+    fn server_config_yaml_carries_s3_credentials_but_no_unit_args_do() {
+        use secrecy::SecretString;
+
+        let mut config = config();
+        assert!(k3s_server_config_yaml(&config, None).is_none());
+
+        let s3 = ResolvedS3 {
+            access_key: SecretString::from("AKIA-test"),
+            secret_key: SecretString::from("s3cr3t"),
+        };
+        assert!(
+            k3s_server_config_yaml(&config, Some(&s3)).is_none(),
+            "no S3 section in the config means no file"
+        );
+
+        config.k3s.etcd_snapshots.s3 = Some(pvekube_core::EtcdS3 {
+            bucket: "pvekube-snapshots".to_owned(),
+            endpoint: Some("https://minio.example.test".to_owned()),
+            region: Some("us-east-1".to_owned()),
+            access_key: pvekube_core::config::SecretRef::Env {
+                env: "S3_ACCESS_KEY".to_owned(),
+            },
+            secret_key: pvekube_core::config::SecretRef::Env {
+                env: "S3_SECRET_KEY".to_owned(),
+            },
+        });
+        let yaml = k3s_server_config_yaml(&config, Some(&s3)).expect("config file");
+        assert!(
+            yaml.contains("etcd-s3: 'true'") || yaml.contains("etcd-s3: true"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("etcd-s3-bucket: pvekube-snapshots"), "{yaml}");
+        assert!(
+            yaml.contains("etcd-s3-endpoint: https://minio.example.test"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("etcd-s3-region: us-east-1"), "{yaml}");
+        assert!(yaml.contains("etcd-s3-access-key: AKIA-test"), "{yaml}");
+        assert!(yaml.contains("etcd-s3-secret-key: s3cr3t"), "{yaml}");
+        assert!(
+            yaml.contains("etcd-s3-skip-ssl-verify: 'false'")
+                || yaml.contains("etcd-s3-skip-ssl-verify: false"),
+            "{yaml}"
+        );
+
+        // The unit args never carry credentials; the schedule stays visible.
+        let node = server_node();
+        let args = k3s_server_args(&config, &node, true, None).join(" ");
+        assert!(!args.contains("s3cr3t"), "{args}");
+        assert!(!args.contains("AKIA-test"), "{args}");
+        assert!(
+            args.contains("--etcd-snapshot-schedule-cron=0 */6 * * *"),
+            "{args}"
+        );
+    }
+
+    #[test]
     fn template_vmid_follows_the_strategy() {
         let mut config = config();
         assert_eq!(template_vmid(&config, 0), 9000);
@@ -649,6 +771,8 @@ mod tests {
         assert!(joined.contains("--disable=traefik"));
         assert!(joined.contains("--secrets-encryption"));
         assert!(joined.contains("--node-ip=192.168.10.11"));
+        assert!(joined.contains("--etcd-snapshot-schedule-cron=0 */6 * * *"));
+        assert!(joined.contains("--etcd-snapshot-retention=10"));
         // Joining servers point at the seed instead of cluster-init.
         let joiner_args = k3s_server_args(&config, &node, false, Some(("192.168.10.11", "K10t")));
         let joined = joiner_args.join(" ");

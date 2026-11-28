@@ -89,3 +89,44 @@ fn plan_requires_config() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--config is required"));
 }
+
+#[test]
+fn new_flags_are_exposed_and_a_bad_server_spec_is_rejected() {
+    for (args, needle) in [
+        (vec!["scale", "--help"], "--add-servers"),
+        (vec!["scale", "--help"], "--remove-servers"),
+        (vec!["down", "--help"], "--orphans"),
+        (vec!["images", "--help"], "rebuild"),
+        (vec!["up", "--help"], "--image-file"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvekube"))
+            .args(&args)
+            .output()
+            .expect("pvekube runs");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{args:?}: {stdout}");
+        assert!(
+            stdout.contains(needle),
+            "{args:?} is missing {needle}: {stdout}"
+        );
+    }
+
+    // A malformed spec fails before anything is written; the shared fixture
+    // must stay untouched.
+    let output = Command::new(env!("CARGO_BIN_EXE_pvekube"))
+        .args([
+            "scale",
+            "--add-servers",
+            "name=x,ip=192.168.10.14/24,vmid=7",
+            "-c",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../pvekube-core/tests/fixtures/cluster.yaml"
+            ),
+        ])
+        .output()
+        .expect("pvekube runs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown key"), "{stderr}");
+}

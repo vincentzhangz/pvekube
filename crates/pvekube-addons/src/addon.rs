@@ -1,5 +1,8 @@
 //! The `Addon` contract and its rendered artifacts.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 
 use pvekube_core::config::ClusterConfig;
@@ -121,6 +124,19 @@ pub trait Addon: Send + Sync {
     fn enabled(&self, config: &ClusterConfig) -> bool;
 
     fn render(&self, config: &ClusterConfig) -> Result<RenderedAddon, AddonError>;
+
+    /// Post-apply migration work that must run between chart upgrades, with
+    /// `previous` being what the last successful apply recorded. Default:
+    /// nothing to migrate.
+    async fn converge(
+        &self,
+        _config: &ClusterConfig,
+        _kube: &Arc<dyn crate::kube::KubeApplier>,
+        _previous: Option<&pvekube_core::AddonRecord>,
+        _timeout: Duration,
+    ) -> Result<(), AddonError> {
+        Ok(())
+    }
 
     /// Confirm the addon actually works after everything is deployed.
     async fn verify(

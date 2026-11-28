@@ -36,6 +36,17 @@ pub struct PhaseRecord {
     pub updated_at: String,
 }
 
+/// What was last applied for one addon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonRecord {
+    pub version: String,
+    /// Chart revision (Istio canary); `None` for addons without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterState {
     #[serde(default = "default_state_schema")]
@@ -48,6 +59,9 @@ pub struct ClusterState {
     pub nodes: BTreeMap<String, NodeRecord>,
     #[serde(default)]
     pub phases: BTreeMap<String, PhaseRecord>,
+    /// Addon name → what was applied.
+    #[serde(default)]
+    pub addons: BTreeMap<String, AddonRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_endpoint: Option<String>,
 }
@@ -63,6 +77,7 @@ impl Default for ClusterState {
             templates: BTreeMap::new(),
             nodes: BTreeMap::new(),
             phases: BTreeMap::new(),
+            addons: BTreeMap::new(),
             api_endpoint: None,
         }
     }
