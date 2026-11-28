@@ -1135,6 +1135,96 @@ mod ssh_phase_tests {
         ) -> Result<pvekube_proxmox::TaskStatus, pvekube_proxmox::ProxmoxError> {
             unused!()
         }
+        async fn create_role(
+            &self,
+            _: &str,
+            _: &[&str],
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn role_privs(
+            &self,
+            _: &str,
+        ) -> Result<Option<Vec<String>>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn set_role_privs(
+            &self,
+            _: &str,
+            _: &[&str],
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn create_user(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn set_acl(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_acl(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn create_token(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn rotate_token(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_token(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_user(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn delete_role(&self, _: &str) -> Result<(), pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn list_cluster_vms(
+            &self,
+        ) -> Result<Vec<pvekube_proxmox::ClusterVm>, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn migrate_qemu(
+            &self,
+            _: &str,
+            _: u32,
+            _: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
+        async fn upload_image(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &std::path::Path,
+            _: &str,
+        ) -> Result<String, pvekube_proxmox::ProxmoxError> {
+            unused!()
+        }
     }
 
     fn resolved(name: &str, ip: &str, role: NodeRole) -> ResolvedNode {

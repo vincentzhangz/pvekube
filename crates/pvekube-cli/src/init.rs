@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use secrecy::SecretString;
 
 use pvekube_core::config::{
     self, AgentOverride, AgentsSection, Arch, ClusterConfig, ClusterSection, Distro, GeneratedBy,
@@ -22,6 +23,22 @@ pub struct InitOptions {
     pub storage: String,
     pub bridge: String,
     pub proxmox_nodes: Vec<String>,
+    /// Proxmox user for the bootstrap login (`root@pam` by default).
+    pub proxmox_user: String,
+    /// Create the role/user/token on Proxmox and store the secret in the OS
+    /// keyring.
+    pub bootstrap: bool,
+    /// Print the `pveum` handbook instead of bootstrapping; keeps the env
+    /// reference.
+    pub no_bootstrap: bool,
+    /// Regenerate the token secret when the token already exists.
+    pub rotate_token: bool,
+    /// `keyring` or `env`; defaults to `keyring` with `--bootstrap`, else
+    /// `env`.
+    pub token_store: Option<String>,
+    /// Password for the bootstrap login (wizard path); the headless path
+    /// reads `PVE_PASSWORD`.
+    pub password: Option<zeroize::Zeroizing<String>>,
     pub distro: Distro,
     pub os_version: String,
     pub arch: Arch,
@@ -39,7 +56,9 @@ pub struct InitOptions {
 /// Build the cluster config from init options, validate it, and write it
 /// stamped to the requested path (default: the cluster state dir).
 pub fn run_init(options: &InitOptions, state_dir: Option<&Path>) -> Result<PathBuf> {
+    let token_secret = prepare_token_secret(options)?;
     let mut config = generate_config(options)?;
+    config.proxmox.token_secret = token_secret;
 
     let report = pvekube_core::validate(&config);
     if !report.is_ok() {
@@ -76,6 +95,102 @@ pub fn run_init(options: &InitOptions, state_dir: Option<&Path>) -> Result<PathB
         target.display()
     );
     Ok(target)
+}
+
+/// Which `tokenSecret` form the generated config uses.
+enum TokenStoreChoice {
+    Env,
+    Keyring,
+}
+
+/// Resolve the `tokenSecret` form, creating the Proxmox-side credentials
+/// first when `--bootstrap` is set.
+fn prepare_token_secret(options: &InitOptions) -> Result<SecretRef> {
+    if options.bootstrap && options.no_bootstrap {
+        bail!("--bootstrap and --no-bootstrap are mutually exclusive");
+    }
+    let store = match options.token_store.as_deref() {
+        Some("env") => TokenStoreChoice::Env,
+        Some("keyring") => TokenStoreChoice::Keyring,
+        Some(other) => bail!("unknown token store {other:?} (keyring|env)"),
+        None if options.bootstrap => TokenStoreChoice::Keyring,
+        None => TokenStoreChoice::Env,
+    };
+    if options.no_bootstrap {
+        println!(
+            "{}",
+            crate::bootstrap::pveum_handbook(&options.cluster_name)
+        );
+    }
+    match store {
+        TokenStoreChoice::Env => {
+            if options.bootstrap {
+                bail!(
+                    "--bootstrap stores the token in the OS keyring; pass --token-store keyring \
+                     or drop --bootstrap"
+                );
+            }
+            Ok(SecretRef::Env {
+                env: options.token_secret_env.clone(),
+            })
+        }
+        TokenStoreChoice::Keyring => {
+            if options.bootstrap {
+                bootstrap_token(options)?;
+            }
+            Ok(SecretRef::Keyring {
+                keyring: options.cluster_name.clone(),
+            })
+        }
+    }
+}
+
+/// Headless `--bootstrap`: TLS probe unless pinned, ticket login (password
+/// from the wizard or `PVE_PASSWORD`, TOTP from `PVE_TOTP`), then the
+/// idempotent role/user/token setup.
+fn bootstrap_token(options: &InitOptions) -> Result<()> {
+    let password = match options.password.clone() {
+        Some(password) => SecretString::from(password.to_string()),
+        None => {
+            let password = std::env::var("PVE_PASSWORD")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .context(
+                    "--bootstrap needs the Proxmox password: set PVE_PASSWORD, or run the wizard",
+                )?;
+            SecretString::from(password)
+        }
+    };
+    let totp = std::env::var("PVE_TOTP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(SecretString::from);
+    let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+    runtime.block_on(async {
+        let fingerprint = match options.tls_fingerprint.clone() {
+            Some(fingerprint) => fingerprint,
+            None => {
+                let probed = crate::bootstrap::probe_tls(&options.endpoint)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("TLS probe failed: {error}"))?;
+                println!(
+                    "pinned TLS fingerprint {probed} (trust on first use; verify it against the host)"
+                );
+                probed
+            }
+        };
+        let client = crate::bootstrap::ticket_login(
+            &options.endpoint,
+            &options.proxmox_user,
+            password,
+            Some(&fingerprint),
+            totp,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Proxmox login failed: {error}"))?;
+        crate::bootstrap::bootstrap(&client, &options.cluster_name, options.rotate_token).await?;
+        Ok(())
+    })
 }
 
 fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
@@ -253,15 +368,129 @@ fn expand_home(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-/// Run the interactive wizard on the terminal; returns the selection for
-/// the CLI to turn into options (None when cancelled).
-pub fn run_wizard() -> Result<pvekube_tui::wizard::InitSelection> {
+/// Run the interactive wizard and, when the operator picked password auth,
+/// the TLS probe / login / bootstrap; writes the config and returns its path
+/// (`None` when cancelled).
+pub fn run_interactive(state_dir: Option<&Path>) -> Result<Option<PathBuf>> {
     let choices = pvekube_tui::wizard::discover_ssh_keys(default_ssh_dir());
     let mut terminal = ratatui::init();
-    let state = pvekube_tui::wizard::WizardState::new(&choices);
-    let result = pvekube_tui::wizard::run(&mut terminal, state);
+    let mut state = pvekube_tui::wizard::WizardState::new(&choices);
+    let mut fingerprint: Option<String> = None;
+    let mut bootstrapped = false;
+    let mut attempts = 0u32;
+    let mut pending: Option<pvekube_tui::wizard::ProxmoxRequest> = None;
+
+    let selection = loop {
+        if pending.is_none() {
+            let outcome = pvekube_tui::wizard::run_until(
+                &mut terminal,
+                state,
+                pvekube_tui::wizard::Step::Confirm,
+            );
+            state = outcome.state;
+            match outcome.progress {
+                pvekube_tui::wizard::WizardProgress::Cancelled => break None,
+                pvekube_tui::wizard::WizardProgress::Reached(_) => {
+                    break Some(state.to_init_options());
+                }
+                pvekube_tui::wizard::WizardProgress::NeedsProxmox(request) => {
+                    pending = Some(request);
+                }
+            }
+        }
+        let request = pending.take().expect("set above");
+        match proxmox_step_interactive(&mut terminal, &request, &mut state, &mut fingerprint) {
+            Ok(()) => {
+                bootstrapped = true;
+            }
+            Err(error) => {
+                attempts += 1;
+                if attempts >= 5 {
+                    ratatui::restore();
+                    return Err(error.context("Proxmox bootstrap failed 5 times"));
+                }
+                let outcome = pvekube_tui::wizard::resume_with_error(
+                    &mut terminal,
+                    state,
+                    &format!("{error:#}"),
+                );
+                state = outcome.state;
+                match outcome.progress {
+                    pvekube_tui::wizard::WizardProgress::Cancelled => break None,
+                    pvekube_tui::wizard::WizardProgress::NeedsProxmox(next) => {
+                        pending = Some(next);
+                    }
+                    pvekube_tui::wizard::WizardProgress::Reached(_) => {
+                        break Some(state.to_init_options());
+                    }
+                }
+            }
+        }
+    };
     ratatui::restore();
-    Ok(result)
+
+    let Some(selection) = selection else {
+        println!("cancelled");
+        return Ok(None);
+    };
+    let mut options = options_from_selection(&selection);
+    if bootstrapped {
+        // The bootstrap already created the credentials; the config just
+        // refers to the keyring entry it wrote.
+        options.bootstrap = false;
+        options.no_bootstrap = false;
+        options.token_store = Some("keyring".to_owned());
+        options.token_id = crate::bootstrap::PVEKUBE_TOKEN_ID.to_owned();
+        options.password = None;
+        options.tls_fingerprint = fingerprint.clone().or(options.tls_fingerprint);
+    }
+    run_init(&options, state_dir).map(Some)
+}
+
+/// TOFU the endpoint's certificate, log in with the wizard's password, and
+/// run the idempotent bootstrap. The confirmed fingerprint is written back
+/// into the wizard so the generated config pins exactly what was verified.
+fn proxmox_step_interactive(
+    terminal: &mut ratatui::DefaultTerminal,
+    request: &pvekube_tui::wizard::ProxmoxRequest,
+    state: &mut pvekube_tui::wizard::WizardState,
+    fingerprint: &mut Option<String>,
+) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+    let probed = runtime
+        .block_on(crate::bootstrap::probe_tls(&request.endpoint))
+        .map_err(|error| anyhow::anyhow!("TLS probe failed: {error}"))?;
+    if !pvekube_tui::wizard::confirm_fingerprint(terminal, &request.endpoint, &probed) {
+        *fingerprint = None;
+        bail!("fingerprint not confirmed");
+    }
+    *fingerprint = Some(probed.clone());
+    state.set_fingerprint(&probed);
+
+    let totp = std::env::var("PVE_TOTP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(SecretString::from)
+        .or_else(|| {
+            pvekube_tui::wizard::prompt_totp(terminal)
+                .filter(|code| !code.is_empty())
+                .map(|code| SecretString::from(code.to_string()))
+        });
+    let password = SecretString::from(request.password.to_string());
+
+    runtime.block_on(async {
+        let client = crate::bootstrap::ticket_login(
+            &request.endpoint,
+            &request.username,
+            password,
+            fingerprint.as_deref(),
+            totp,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Proxmox login failed: {error}"))?;
+        crate::bootstrap::bootstrap(&client, &request.cluster, false).await?;
+        Ok(())
+    })
 }
 
 fn default_ssh_dir() -> std::path::PathBuf {
@@ -288,10 +517,19 @@ pub fn options_from_selection(selection: &pvekube_tui::wizard::InitSelection) ->
         endpoint: selection.endpoint.clone(),
         token_id: selection.token_id.clone(),
         token_secret_env: selection.token_secret_env.clone(),
-        tls_fingerprint: selection.tls_fingerprint.clone(),
+        tls_fingerprint: selection
+            .tls_fingerprint
+            .clone()
+            .or_else(|| selection.fingerprint.clone()),
         storage: selection.storage.clone(),
         bridge: selection.bridge.clone(),
         proxmox_nodes: selection.pve_nodes.clone(),
+        proxmox_user: selection.proxmox_user.clone(),
+        bootstrap: selection.password.is_some(),
+        no_bootstrap: false,
+        rotate_token: false,
+        token_store: selection.password.as_ref().map(|_| "keyring".to_owned()),
+        password: selection.password.clone(),
         distro: Distro::Debian, // refined below from os_selection
         os_version: String::new(),
         arch: Arch::Amd64,
@@ -362,6 +600,12 @@ mod tests {
             storage: "local-lvm".to_owned(),
             bridge: "vmbr0".to_owned(),
             proxmox_nodes: vec!["pve1".to_owned(), "pve2".to_owned(), "pve3".to_owned()],
+            proxmox_user: "root@pam".to_owned(),
+            bootstrap: false,
+            no_bootstrap: false,
+            rotate_token: false,
+            token_store: None,
+            password: None,
             distro: Distro::Debian,
             os_version: "12".to_owned(),
             arch: Arch::Amd64,

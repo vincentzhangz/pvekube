@@ -89,12 +89,62 @@ pub struct StorageEntry {
     pub vmid: Option<u32>,
 }
 
-/// Result of `POST /access/ticket` (bootstrap login only).
+/// One entry of `GET /cluster/resources?type=vm`: the whole cluster's VMs and
+/// templates in a single call.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ClusterVm {
+    pub vmid: u32,
+    pub name: String,
+    pub node: String,
+    #[serde(default, deserialize_with = "boolish")]
+    pub template: bool,
+    #[serde(default, deserialize_with = "tags_string")]
+    pub tags: Vec<String>,
+}
+
+/// PVE's tag strings are semicolon-separated; empty entries are dropped.
+fn parse_tags(raw: &str) -> Vec<String> {
+    raw.split(';')
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn tags_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(parse_tags)
+        .unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Boolish {
+    Bool(bool),
+    Int(u8),
+}
+
+/// PVE serializes booleans as `0`/`1` on some endpoints and `true`/`false` on
+/// others.
+fn boolish<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(match Option::<Boolish>::deserialize(deserializer)? {
+        Some(Boolish::Bool(value)) => value,
+        Some(Boolish::Int(value)) => value != 0,
+        None => false,
+    })
+}
+
+/// Result of `POST /access/ticket` (bootstrap login only). A TFA-protected
+/// account answers `NeedTFA` plus a half ticket instead of the ticket/CSRF
+/// pair, and only the follow-up call carries `CSRFPreventionToken`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TicketResponse {
     pub ticket: String,
-    #[serde(rename = "CSRFPreventionToken")]
+    #[serde(rename = "CSRFPreventionToken", default)]
     pub csrf_prevention_token: String,
+    #[serde(rename = "NeedTFA", default)]
+    pub need_tfa: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -208,5 +258,48 @@ mod tests {
             config.raw.get("something-else"),
             Some(&serde_json::json!(42))
         );
+    }
+
+    #[test]
+    fn cluster_vm_parses_pve_tag_string_and_numeric_template_flag() {
+        let listed: Vec<ClusterVm> = serde_json::from_value(serde_json::json!([
+            {
+                "vmid": 9001,
+                "name": "k3s-template",
+                "node": "pve1",
+                "template": 1,
+                "tags": "pvekube; role=template;;cluster=lab "
+            },
+            {"vmid": 101, "name": "k3s-server-1", "node": "pve2"}
+        ]))
+        .expect("cluster resources");
+        assert!(listed[0].template);
+        assert_eq!(
+            listed[0].tags,
+            vec!["pvekube", "role=template", "cluster=lab"]
+        );
+        assert_eq!(listed[0].node, "pve1");
+        assert!(!listed[1].template);
+        assert!(listed[1].tags.is_empty());
+    }
+
+    #[test]
+    fn ticket_response_distinguishes_tfa_challenge() {
+        let challenge: TicketResponse = serde_json::from_value(serde_json::json!({
+            "NeedTFA": 1,
+            "ticket": "PVE:half:ticket"
+        }))
+        .expect("tfa challenge");
+        assert_eq!(challenge.need_tfa, Some(1));
+        assert_eq!(challenge.ticket, "PVE:half:ticket");
+        assert!(challenge.csrf_prevention_token.is_empty());
+
+        let ticket: TicketResponse = serde_json::from_value(serde_json::json!({
+            "ticket": "PVE:root@pam:ticket",
+            "CSRFPreventionToken": "PVECSRFToken:csrf"
+        }))
+        .expect("ticket");
+        assert_eq!(ticket.need_tfa, None);
+        assert_eq!(ticket.csrf_prevention_token, "PVECSRFToken:csrf");
     }
 }

@@ -141,6 +141,22 @@ struct InitArgs {
     /// Environment variable holding the token secret
     #[arg(long, default_value = "PVE_TOKEN_SECRET")]
     token_secret_env: String,
+    /// Proxmox user for the bootstrap login (root@pam by default)
+    #[arg(long, default_value = "root@pam")]
+    proxmox_user: String,
+    /// Create the role/user/token on Proxmox and store the secret in the OS
+    /// keyring (password from PVE_PASSWORD, TOTP from PVE_TOTP)
+    #[arg(long)]
+    bootstrap: bool,
+    /// Print the `pveum` commands for a manual setup instead of bootstrapping
+    #[arg(long)]
+    no_bootstrap: bool,
+    /// Regenerate the token secret when the token already exists
+    #[arg(long)]
+    rotate_token: bool,
+    /// Where the token secret lives: keyring or env
+    #[arg(long)]
+    token_store: Option<String>,
     /// Expected TLS certificate fingerprint (colons optional)
     #[arg(long)]
     tls_fingerprint: Option<String>,
@@ -241,6 +257,10 @@ enum Command {
         /// Also destroy the golden template
         #[arg(long)]
         include_template: bool,
+        /// After destroying the VMs, delete the pvekube token, ACLs, user,
+        /// and role from Proxmox (needs an admin login)
+        #[arg(long)]
+        purge_credentials: bool,
         /// Proceed without a confirmation listing
         #[arg(long)]
         yes: bool,
@@ -349,12 +369,14 @@ enum Command {
 }
 
 mod addons_cmd;
+mod bootstrap;
 mod config_cmd;
 mod day2;
 mod init;
 mod kubeconfig_cmd;
 mod preview;
 mod release;
+mod secrets;
 mod self_cmd;
 mod up;
 mod update_check;
@@ -423,13 +445,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             let interactive = args.wizard
                 || (args.name.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()));
             if interactive {
-                let selection = init::run_wizard()?;
-                if selection.cancelled {
-                    eprintln!("cancelled");
-                    return Ok(ExitCode::SUCCESS);
-                }
-                let options = init::options_from_selection(&selection);
-                init::run_init(&options, cli.state_dir.as_deref())?;
+                let _ = init::run_interactive(cli.state_dir.as_deref())?;
                 return Ok(ExitCode::SUCCESS);
             }
             let options = init::InitOptions {
@@ -443,6 +459,12 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 storage: args.storage,
                 bridge: args.bridge,
                 proxmox_nodes: args.pve_nodes,
+                proxmox_user: args.proxmox_user,
+                bootstrap: args.bootstrap,
+                no_bootstrap: args.no_bootstrap,
+                rotate_token: args.rotate_token,
+                token_store: args.token_store,
+                password: None,
                 distro: args
                     .os
                     .parse()
@@ -557,6 +579,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
         }
         Command::Down {
             include_template,
+            purge_credentials,
             yes,
             dry_run,
             config,
@@ -581,6 +604,12 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 include_template,
                 yes,
             ))?;
+            if purge_credentials {
+                if !yes {
+                    anyhow::bail!("--purge-credentials is destructive; pass --yes to confirm");
+                }
+                runtime_block_on(day2::purge_credentials(&cluster_config))?;
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Scale {

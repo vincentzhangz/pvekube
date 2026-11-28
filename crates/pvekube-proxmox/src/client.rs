@@ -24,6 +24,12 @@ pub enum ProxmoxError {
     Auth(String),
     #[error("HTTP request failed: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("cannot read {path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Proxmox returned HTTP {status}: {body}")]
     Status { status: u16, body: String },
     #[error("invalid JSON from Proxmox: {0}")]
@@ -124,19 +130,20 @@ impl ProxmoxClient {
     }
 
     /// One-shot password login used only by `init` bootstrap: exchanges the
-    /// user's password (plus optional TOTP appended by the caller) for a
-    /// session ticket. The returned client authenticates with the ticket;
-    /// the password is dropped when the future completes.
+    /// user's password (plus, for a TFA-protected account, the TOTP code) for
+    /// a session ticket. The returned client authenticates with the ticket;
+    /// the password and OTP are dropped when the future completes.
     pub async fn bootstrap_ticket(
         endpoint: &str,
         username: &str,
         password: impl Into<SecretString>,
+        totp: Option<SecretString>,
         tls_fingerprint: Option<&str>,
     ) -> Result<Self, ProxmoxError> {
         ensure_crypto_provider();
         let http = build_http(tls_fingerprint)?;
         let endpoint = parse_endpoint(endpoint)?;
-        Self::bootstrap_ticket_with(http, endpoint, username, password.into()).await
+        Self::bootstrap_ticket_with(http, endpoint, username, password.into(), totp).await
     }
 
     async fn bootstrap_ticket_with(
@@ -144,27 +151,38 @@ impl ProxmoxClient {
         endpoint: url::Url,
         username: &str,
         password: SecretString,
+        totp: Option<SecretString>,
     ) -> Result<Self, ProxmoxError> {
-        let response = http
-            .post(join(&endpoint, "/api2/json/access/ticket"))
-            .form(&[
+        let mut ticket = ticket_request(
+            &http,
+            &endpoint,
+            &[
                 ("username", username),
                 ("password", password.expose_secret()),
-            ])
-            .send()
+            ],
+        )
+        .await?;
+        if ticket.need_tfa == Some(1) {
+            // PVE's second factor contract: the half ticket goes in
+            // `tfa-challenge` and the OTP replaces the password.
+            let Some(totp) = totp else {
+                return Err(ProxmoxError::Auth(
+                    "this account requires a TOTP code; pass one (PVE_TOTP) or use an API token"
+                        .to_owned(),
+                ));
+            };
+            let half_ticket = ticket.ticket.clone();
+            ticket = ticket_request(
+                &http,
+                &endpoint,
+                &[
+                    ("username", username),
+                    ("password", totp.expose_secret()),
+                    ("tfa-challenge", half_ticket.as_str()),
+                ],
+            )
             .await?;
-        let status = response.status();
-        let body = response.text().await?;
-        if !status.is_success() {
-            return Err(ProxmoxError::Status {
-                status: status.as_u16(),
-                body,
-            });
         }
-        let envelope: Envelope<TicketResponse> = serde_json::from_str(&body)?;
-        let ticket = envelope
-            .data
-            .ok_or_else(|| ProxmoxError::MissingData("/access/ticket".to_owned()))?;
         Ok(Self {
             http,
             endpoint,
@@ -315,6 +333,32 @@ impl ProxmoxClient {
         Ok(envelope.data)
     }
 
+    /// Multipart form POST for storage uploads: the file part is streamed
+    /// from disk, never buffered.
+    pub(crate) async fn post_multipart<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        form: reqwest::multipart::Form,
+    ) -> Result<T, ProxmoxError> {
+        let request = self
+            .authorize(self.http.post(self.api_url(path)?), true)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .multipart(form);
+        let response = request.send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(ProxmoxError::Status {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let envelope: Envelope<T> = serde_json::from_str(&body)?;
+        envelope
+            .data
+            .ok_or_else(|| ProxmoxError::MissingData(path.to_owned()))
+    }
+
     /// Poll a task to completion. Parses the node from the UPID, polls the
     /// task status endpoint with capped exponential backoff, and fails on
     /// a non-OK exit code. On failure the tail of the task log is included.
@@ -363,6 +407,32 @@ impl ProxmoxClient {
     }
 }
 
+/// One `POST /api2/json/access/ticket` round trip. A TFA-protected account
+/// answers with `NeedTFA` and a half ticket in the same envelope shape.
+async fn ticket_request(
+    http: &reqwest::Client,
+    endpoint: &url::Url,
+    form: &[(&str, &str)],
+) -> Result<TicketResponse, ProxmoxError> {
+    let response = http
+        .post(join(endpoint, "/api2/json/access/ticket"))
+        .form(form)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(ProxmoxError::Status {
+            status: status.as_u16(),
+            body,
+        });
+    }
+    let envelope: Envelope<TicketResponse> = serde_json::from_str(&body)?;
+    envelope
+        .data
+        .ok_or_else(|| ProxmoxError::MissingData("/access/ticket".to_owned()))
+}
+
 fn join(endpoint: &url::Url, path: &str) -> url::Url {
     let base = endpoint.as_str().trim_end_matches('/');
     url::Url::parse(&format!("{base}{path}")).expect("endpoint + absolute path is a valid URL")
@@ -390,6 +460,7 @@ impl ProxmoxClient {
         endpoint: &str,
         username: &str,
         password: impl Into<SecretString>,
+        totp: Option<SecretString>,
     ) -> Result<Self, ProxmoxError> {
         ensure_crypto_provider();
         let http = reqwest::Client::builder()
@@ -397,7 +468,7 @@ impl ProxmoxClient {
             .build()
             .expect("test http client");
         let endpoint = url::Url::parse(endpoint).expect("test endpoint");
-        Self::bootstrap_ticket_with(http, endpoint, username, password.into()).await
+        Self::bootstrap_ticket_with(http, endpoint, username, password.into(), totp).await
     }
 }
 

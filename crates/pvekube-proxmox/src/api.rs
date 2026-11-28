@@ -10,7 +10,7 @@ use async_trait::async_trait;
 
 use crate::client::{ProxmoxClient, ProxmoxError};
 use crate::types::{
-    NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, VmConfig, VmStatus,
+    ClusterVm, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, VmConfig, VmStatus,
 };
 
 /// One qemu configuration parameter (`agent=1`, `cores=2`, ...). The API
@@ -108,6 +108,126 @@ pub trait ProxmoxApi: Send + Sync {
     /// Wait for a task to finish (bounded by `timeout`), failing on a
     /// non-OK exit code.
     async fn wait_task(&self, upid: &str, timeout: Duration) -> Result<TaskStatus, ProxmoxError>;
+
+    /// Create an access-control role holding exactly `privs`.
+    async fn create_role(&self, role_id: &str, privs: &[&str]) -> Result<(), ProxmoxError>;
+
+    /// Privileges of a role; `None` when Proxmox answers 404 (no such role).
+    async fn role_privs(&self, role_id: &str) -> Result<Option<Vec<String>>, ProxmoxError>;
+
+    /// Replace a role's privilege set.
+    async fn set_role_privs(&self, role_id: &str, privs: &[&str]) -> Result<(), ProxmoxError>;
+
+    /// Create a service user without a password (token auth only).
+    async fn create_user(&self, user_id: &str) -> Result<(), ProxmoxError>;
+
+    /// Grant `role_id` to `subject` (user or `user!token`) below `path`.
+    async fn set_acl(&self, path: &str, role_id: &str, subject: &str) -> Result<(), ProxmoxError>;
+
+    /// Remove the ACL entry granting `role_id` to `subject` below `path`.
+    async fn delete_acl(
+        &self,
+        path: &str,
+        role_id: &str,
+        subject: &str,
+    ) -> Result<(), ProxmoxError>;
+
+    /// Create an API token; the returned secret is only ever shown once.
+    async fn create_token(
+        &self,
+        user_id: &str,
+        token: &str,
+        privsep: bool,
+    ) -> Result<String, ProxmoxError>;
+
+    /// Regenerate an API token's secret; returns the new secret.
+    async fn rotate_token(&self, user_id: &str, token: &str) -> Result<String, ProxmoxError>;
+
+    async fn delete_token(&self, user_id: &str, token: &str) -> Result<(), ProxmoxError>;
+    async fn delete_user(&self, user_id: &str) -> Result<(), ProxmoxError>;
+    async fn delete_role(&self, role_id: &str) -> Result<(), ProxmoxError>;
+
+    /// Every VM and template of the cluster, with its tags.
+    async fn list_cluster_vms(&self) -> Result<Vec<ClusterVm>, ProxmoxError>;
+
+    /// Move a VM to another node with its local disks. Returns the task UPID.
+    async fn migrate_qemu(
+        &self,
+        node: &str,
+        vmid: u32,
+        target: &str,
+    ) -> Result<String, ProxmoxError>;
+
+    /// Upload a local file into a storage (`content = import`). Returns the
+    /// task UPID.
+    async fn upload_image(
+        &self,
+        node: &str,
+        storage: &str,
+        filename: &str,
+        path: &std::path::Path,
+        content: &str,
+    ) -> Result<String, ProxmoxError>;
+}
+
+/// PVE joins list values with commas; empty entries are dropped.
+fn split_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `GET /access/roles/{id}` replies with the bare privilege string on older
+/// releases and with a `privs` field on current ones.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RolePrivs {
+    Object { privs: Option<String> },
+    Plain(String),
+}
+
+impl RolePrivs {
+    fn into_vec(self) -> Vec<String> {
+        let raw = match self {
+            Self::Object { privs } => privs.unwrap_or_default(),
+            Self::Plain(raw) => raw,
+        };
+        split_list(&raw)
+    }
+}
+
+/// Response of the token endpoints; only the secret is of interest.
+#[derive(serde::Deserialize)]
+struct TokenSecret {
+    value: String,
+}
+
+/// PVE answers the access-control mutations with `{"data": null}`, which the
+/// transport reports as `MissingData`; for these calls that is success.
+fn ignore_missing_data<T>(result: Result<T, ProxmoxError>) -> Result<(), ProxmoxError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(ProxmoxError::MissingData(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// `PUT /access/acl` form: PVE takes the subject in `users` or `tokens`,
+/// never both, and either propagates the grant or deletes it.
+fn acl_form(path: &str, role_id: &str, subject: &str, delete: bool) -> Vec<(&'static str, String)> {
+    let subject_key = if subject.contains('!') {
+        "tokens"
+    } else {
+        "users"
+    };
+    vec![
+        ("path", path.to_owned()),
+        ("roles", role_id.to_owned()),
+        (if delete { "delete" } else { "propagate" }, "1".to_owned()),
+        (subject_key, subject.to_owned()),
+    ]
 }
 
 /// Query-string building shared by the GET-style calls below.
@@ -259,6 +379,140 @@ impl ProxmoxApi for ProxmoxClient {
     async fn wait_task(&self, upid: &str, timeout: Duration) -> Result<TaskStatus, ProxmoxError> {
         self.wait_task(upid, timeout).await
     }
+
+    async fn create_role(&self, role_id: &str, privs: &[&str]) -> Result<(), ProxmoxError> {
+        let form = [("roleid", role_id.to_owned()), ("privs", privs.join(","))];
+        ignore_missing_data(self.post::<serde_json::Value>("/access/roles", &form).await)
+    }
+
+    async fn role_privs(&self, role_id: &str) -> Result<Option<Vec<String>>, ProxmoxError> {
+        match self
+            .get::<RolePrivs>(&format!("/access/roles/{role_id}"))
+            .await
+        {
+            Ok(privs) => Ok(Some(privs.into_vec())),
+            Err(ProxmoxError::Status { status: 404, .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn set_role_privs(&self, role_id: &str, privs: &[&str]) -> Result<(), ProxmoxError> {
+        let form = [("privs", privs.join(","))];
+        ignore_missing_data(
+            self.put::<serde_json::Value>(&format!("/access/roles/{role_id}"), &form)
+                .await,
+        )
+    }
+
+    async fn create_user(&self, user_id: &str) -> Result<(), ProxmoxError> {
+        let form = [("userid", user_id.to_owned())];
+        ignore_missing_data(self.post::<serde_json::Value>("/access/users", &form).await)
+    }
+
+    async fn set_acl(&self, path: &str, role_id: &str, subject: &str) -> Result<(), ProxmoxError> {
+        let form = acl_form(path, role_id, subject, false);
+        ignore_missing_data(self.put::<serde_json::Value>("/access/acl", &form).await)
+    }
+
+    async fn delete_acl(
+        &self,
+        path: &str,
+        role_id: &str,
+        subject: &str,
+    ) -> Result<(), ProxmoxError> {
+        let form = acl_form(path, role_id, subject, true);
+        ignore_missing_data(self.put::<serde_json::Value>("/access/acl", &form).await)
+    }
+
+    async fn create_token(
+        &self,
+        user_id: &str,
+        token: &str,
+        privsep: bool,
+    ) -> Result<String, ProxmoxError> {
+        let form = [("privsep", u8::from(privsep).to_string())];
+        let secret: TokenSecret = self
+            .post(&format!("/access/users/{user_id}/token/{token}"), &form)
+            .await?;
+        Ok(secret.value)
+    }
+
+    async fn rotate_token(&self, user_id: &str, token: &str) -> Result<String, ProxmoxError> {
+        let secret: TokenSecret = self
+            .put(&format!("/access/users/{user_id}/token/{token}"), &[])
+            .await?;
+        Ok(secret.value)
+    }
+
+    async fn delete_token(&self, user_id: &str, token: &str) -> Result<(), ProxmoxError> {
+        ignore_missing_data(
+            self.delete::<serde_json::Value>(&format!("/access/users/{user_id}/token/{token}"))
+                .await,
+        )
+    }
+
+    async fn delete_user(&self, user_id: &str) -> Result<(), ProxmoxError> {
+        ignore_missing_data(
+            self.delete::<serde_json::Value>(&format!("/access/users/{user_id}"))
+                .await,
+        )
+    }
+
+    async fn delete_role(&self, role_id: &str) -> Result<(), ProxmoxError> {
+        ignore_missing_data(
+            self.delete::<serde_json::Value>(&format!("/access/roles/{role_id}"))
+                .await,
+        )
+    }
+
+    async fn list_cluster_vms(&self) -> Result<Vec<ClusterVm>, ProxmoxError> {
+        self.get_optional("/cluster/resources?type=vm")
+            .await
+            .map(|data| data.unwrap_or_default())
+    }
+
+    async fn migrate_qemu(
+        &self,
+        node: &str,
+        vmid: u32,
+        target: &str,
+    ) -> Result<String, ProxmoxError> {
+        let form = [
+            ("target", target.to_owned()),
+            ("with-local-disks", "1".to_owned()),
+        ];
+        self.post(&format!("/nodes/{node}/qemu/{vmid}/migrate"), &form)
+            .await
+    }
+
+    async fn upload_image(
+        &self,
+        node: &str,
+        storage: &str,
+        filename: &str,
+        path: &std::path::Path,
+        content: &str,
+    ) -> Result<String, ProxmoxError> {
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|source| ProxmoxError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        // PVE reads the upload from the part named `filename`, so the streamed
+        // file part carries that name (plus the field of the same name, which
+        // the API documents as the parameter list entry).
+        let form = reqwest::multipart::Form::new()
+            .text("content", content.to_owned())
+            .text("filename", filename.to_owned())
+            .part(
+                "filename",
+                reqwest::multipart::Part::stream(reqwest::Body::from(file))
+                    .file_name(filename.to_owned()),
+            );
+        self.post_multipart(&format!("/nodes/{node}/storage/{storage}/upload"), form)
+            .await
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +620,7 @@ mod wiremock_tests {
             &server.uri(),
             "root@pam",
             SecretString::from("hunter2"),
+            None,
         )
         .await
         .expect("bootstrap login");
@@ -506,5 +761,484 @@ mod wiremock_tests {
             .await
             .expect("download task");
         assert!(upid.starts_with("UPID:pve1:"));
+    }
+
+    /// Body matcher requiring an exact form encoding, so a test can prove no
+    /// extra parameter (a password, say) is sent.
+    struct BodyExact(&'static str);
+
+    impl wiremock::Match for BodyExact {
+        fn matches(&self, request: &wiremock::Request) -> bool {
+            request.body == self.0.as_bytes()
+        }
+    }
+
+    #[tokio::test]
+    async fn create_role_posts_roleid_and_privs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/roles"))
+            .and(BodyExact("roleid=pvekube&privs=VM.Allocate%2CVM.Audit"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        client
+            .create_role("pvekube", &["VM.Allocate", "VM.Audit"])
+            .await
+            .expect("role created");
+    }
+
+    #[tokio::test]
+    async fn role_privs_parses_both_shapes_and_maps_404_to_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api2/json/access/roles/pvekube"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"privs": "VM.Allocate, VM.Audit, "}
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api2/json/access/roles/legacy"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": "VM.Audit"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api2/json/access/roles/absent"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("role does not exist"))
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        assert_eq!(
+            client.role_privs("pvekube").await.expect("existing role"),
+            Some(vec!["VM.Allocate".to_owned(), "VM.Audit".to_owned()])
+        );
+        assert_eq!(
+            client.role_privs("legacy").await.expect("bare string"),
+            Some(vec!["VM.Audit".to_owned()])
+        );
+        assert_eq!(client.role_privs("absent").await.expect("missing"), None);
+    }
+
+    #[tokio::test]
+    async fn set_role_privs_puts_the_privilege_set() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api2/json/access/roles/pvekube"))
+            .and(BodyExact("privs=VM.Allocate%2CVM.Audit"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        client
+            .set_role_privs("pvekube", &["VM.Allocate", "VM.Audit"])
+            .await
+            .expect("privileges updated");
+    }
+
+    #[tokio::test]
+    async fn create_user_posts_userid_without_a_password() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/users"))
+            .and(BodyExact("userid=pvekube%40pve"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        client
+            .create_user("pvekube@pve")
+            .await
+            .expect("user created");
+    }
+
+    #[tokio::test]
+    async fn acl_calls_route_the_subject_to_users_or_tokens() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api2/json/access/acl"))
+            .and(BodyExact(
+                "path=%2F&roles=pvekube&propagate=1&users=pvekube%40pve",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api2/json/access/acl"))
+            .and(BodyExact(
+                "path=%2F&roles=pvekube&propagate=1&tokens=pvekube%40pve%21installer",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        client
+            .set_acl("/", "pvekube", "pvekube@pve")
+            .await
+            .expect("user acl");
+        client
+            .set_acl("/", "pvekube", "pvekube@pve!installer")
+            .await
+            .expect("token acl");
+    }
+
+    #[tokio::test]
+    async fn delete_acl_sends_the_delete_flag() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api2/json/access/acl"))
+            .and(BodyExact(
+                "path=%2F&roles=pvekube&delete=1&tokens=pvekube%40pve%21installer",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        client
+            .delete_acl("/", "pvekube", "pvekube@pve!installer")
+            .await
+            .expect("acl removed");
+    }
+
+    #[tokio::test]
+    async fn token_endpoints_return_the_secret_and_send_privsep() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/users/pvekube@pve/token/installer"))
+            .and(BodyExact("privsep=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"value": "secret-token-value", "full-tokenid": "pvekube@pve!installer"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/users/pvekube@pve/token/legacy"))
+            .and(BodyExact("privsep=0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"value": "unprivileged-value"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/api2/json/access/users/pvekube@pve/token/installer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"value": "rotated-token-value"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        assert_eq!(
+            client
+                .create_token("pvekube@pve", "installer", true)
+                .await
+                .expect("token created"),
+            "secret-token-value"
+        );
+        assert_eq!(
+            client
+                .create_token("pvekube@pve", "legacy", false)
+                .await
+                .expect("unprivileged token created"),
+            "unprivileged-value"
+        );
+        assert_eq!(
+            client
+                .rotate_token("pvekube@pve", "installer")
+                .await
+                .expect("token rotated"),
+            "rotated-token-value"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_calls_target_token_user_and_role_paths() {
+        let server = MockServer::start().await;
+        for path_to_delete in [
+            "/api2/json/access/users/pvekube@pve/token/installer",
+            "/api2/json/access/users/pvekube@pve",
+            "/api2/json/access/roles/pvekube",
+        ] {
+            Mock::given(method("DELETE"))
+                .and(path(path_to_delete))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let client = token_client(&server.uri());
+        client
+            .delete_token("pvekube@pve", "installer")
+            .await
+            .expect("token deleted");
+        client
+            .delete_user("pvekube@pve")
+            .await
+            .expect("user deleted");
+        client.delete_role("pvekube").await.expect("role deleted");
+    }
+
+    #[tokio::test]
+    async fn list_cluster_vms_parses_tags_and_template_flag() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api2/json/cluster/resources"))
+            .and(wiremock::matchers::query_param("type", "vm"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    {
+                        "vmid": 9001,
+                        "name": "k3s-template",
+                        "node": "pve1",
+                        "template": 1,
+                        "tags": "pvekube;role=template;cluster=lab"
+                    },
+                    {"vmid": 101, "name": "k3s-server-1", "node": "pve2"}
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        let listed = client.list_cluster_vms().await.expect("cluster resources");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].vmid, 9001);
+        assert!(listed[0].template);
+        assert_eq!(
+            listed[0].tags,
+            vec!["pvekube", "role=template", "cluster=lab"]
+        );
+        assert_eq!(listed[1].node, "pve2");
+        assert!(!listed[1].template);
+        assert!(listed[1].tags.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migrate_qemu_posts_target_and_local_disks() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/nodes/pve1/qemu/101/migrate"))
+            .and(BodyExact("target=pve2&with-local-disks=1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": "UPID:pve1:00001234:1:1:qmigrate:101:root@pam:"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        let upid = client
+            .migrate_qemu("pve1", 101, "pve2")
+            .await
+            .expect("migration task");
+        assert!(upid.starts_with("UPID:pve1:"));
+    }
+
+    #[tokio::test]
+    async fn upload_image_streams_the_file_as_multipart_import() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let image = dir.path().join("debian-12-genericcloud-amd64.qcow2");
+        std::fs::write(&image, b"pvekube-upload-payload-bytes").expect("upload fixture");
+
+        Mock::given(method("POST"))
+            .and(path("/api2/json/nodes/pve1/storage/local-lvm/upload"))
+            .and(wiremock::matchers::body_string_contains(
+                "name=\"content\"\r\n\r\nimport",
+            ))
+            .and(wiremock::matchers::body_string_contains(
+                "filename=\"debian-12-genericcloud-amd64.qcow2\"",
+            ))
+            .and(wiremock::matchers::body_string_contains(
+                "pvekube-upload-payload-bytes",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": "UPID:pve1:00001234:1:1:imgcopy:9001:root@pam:"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = token_client(&server.uri());
+        let upid = client
+            .upload_image(
+                "pve1",
+                "local-lvm",
+                "debian-12-genericcloud-amd64.qcow2",
+                &image,
+                DOWNLOAD_CONTENT_IMPORT,
+            )
+            .await
+            .expect("upload task");
+        assert!(upid.starts_with("UPID:pve1:"));
+    }
+
+    #[tokio::test]
+    async fn upload_image_reports_a_missing_file() {
+        let server = MockServer::start().await;
+        let client = token_client(&server.uri());
+        let error = client
+            .upload_image(
+                "pve1",
+                "local-lvm",
+                "missing.qcow2",
+                std::path::Path::new("/nonexistent/pvekube/missing.qcow2"),
+                DOWNLOAD_CONTENT_IMPORT,
+            )
+            .await
+            .expect_err("missing file");
+        assert!(matches!(&error, ProxmoxError::Io { path, .. } if path.contains("missing.qcow2")));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_ticket_retries_with_the_totp_challenge() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/ticket"))
+            .and(BodyExact("username=root%40pam&password=hunter2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"NeedTFA": 1, "ticket": "half!"}
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/ticket"))
+            .and(BodyExact(
+                "username=root%40pam&password=123456&tfa-challenge=half%21",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {
+                    "ticket": "PVE:root@pam:ticket",
+                    "CSRFPreventionToken": "PVECSRFToken:csrf"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/nodes/pve1/qemu/100/agent/ping"))
+            .and(header("Cookie", "PVEAuthCookie=PVE:root@pam:ticket"))
+            .and(header("CSRFPreventionToken", "PVECSRFToken:csrf"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = ProxmoxClient::bootstrap_ticket_for_tests(
+            &server.uri(),
+            "root@pam",
+            SecretString::from("hunter2"),
+            Some(SecretString::from("123456")),
+        )
+        .await
+        .expect("tfa ticket login");
+        client
+            .guest_agent_ping("pve1", 100)
+            .await
+            .expect("agent ping with the ticket");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_ticket_requires_a_totp_code_when_pve_demands_one() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/ticket"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": {"NeedTFA": 1, "ticket": "half!"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let error = ProxmoxClient::bootstrap_ticket_for_tests(
+            &server.uri(),
+            "root@pam",
+            SecretString::from("hunter2"),
+            None,
+        )
+        .await
+        .expect_err("totp required");
+        assert!(matches!(
+            &error,
+            ProxmoxError::Auth(message) if message.contains("TOTP")
+        ));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_ticket_maps_http_failures_and_missing_data() {
+        let rejected = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/ticket"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("authentication failure"))
+            .mount(&rejected)
+            .await;
+        let empty = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api2/json/access/ticket"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": null})),
+            )
+            .mount(&empty)
+            .await;
+
+        let error = ProxmoxClient::bootstrap_ticket_for_tests(
+            &rejected.uri(),
+            "root@pam",
+            SecretString::from("wrong"),
+            None,
+        )
+        .await
+        .expect_err("401");
+        assert!(matches!(&error, ProxmoxError::Status { status: 401, .. }));
+
+        let error = ProxmoxClient::bootstrap_ticket_for_tests(
+            &empty.uri(),
+            "root@pam",
+            SecretString::from("hunter2"),
+            None,
+        )
+        .await
+        .expect_err("no data");
+        assert!(matches!(
+            &error,
+            ProxmoxError::MissingData(path) if path == "/access/ticket"
+        ));
     }
 }

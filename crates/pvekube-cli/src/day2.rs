@@ -1,6 +1,7 @@
 //! Day-2 commands: `down`, `scale`, `upgrade`, `status` (Proxmox-side),
 //! `doctor`, `ssh`, and `images`.
 
+use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,23 +14,10 @@ use pvekube_core::plan::{ClusterPlan, NodeRole};
 use pvekube_core::state::ClusterPaths;
 use pvekube_proxmox::{ProxmoxApi, ProxmoxClient};
 
-/// Build the Proxmox client from the cluster config (env/file secrets).
+/// Build the Proxmox client from the cluster config (env/file/keyring
+/// secrets).
 pub fn build_proxmox_client(config: &ClusterConfig) -> Result<ProxmoxClient> {
-    let secret = match &config.proxmox.token_secret {
-        SecretRef::Env { env } => {
-            let value = std::env::var(env)
-                .with_context(|| format!("environment variable {env} is not set"))?;
-            SecretString::from(value)
-        }
-        SecretRef::File { file } => {
-            let value = std::fs::read_to_string(file)
-                .with_context(|| format!("failed to read {}", file.display()))?;
-            SecretString::from(value.trim().to_owned())
-        }
-        SecretRef::Keyring { .. } => {
-            bail!("keyring token storage is not available yet; use env or file")
-        }
-    };
+    let secret = crate::secrets::resolve_token_secret(&config.proxmox.token_secret)?;
     ProxmoxClient::with_token_pinned(
         &config.proxmox.endpoint,
         config.proxmox.token_id.clone(),
@@ -121,6 +109,112 @@ pub async fn down(
     }
     println!("done");
     Ok(())
+}
+
+/// `down --purge-credentials`: delete the token, both ACLs, the user, and the
+/// role the bootstrap created, then the keyring entry. Idempotent: "does not
+/// exist" counts as success.
+pub async fn purge_credentials(config: &ClusterConfig) -> Result<()> {
+    use crate::bootstrap::{PVEKUBE_ROLE, PVEKUBE_TOKEN, PVEKUBE_TOKEN_ID, PVEKUBE_USER};
+
+    if config.proxmox.token_id != PVEKUBE_TOKEN_ID {
+        bail!(
+            "refusing to purge credentials: cluster.yaml uses tokenId {:?}, which pvekube did not \
+             create; run the pveum commands from `pvekube init --no-bootstrap` instead",
+            config.proxmox.token_id
+        );
+    }
+
+    let (user, password, totp) = admin_credentials(&config.cluster.name)?;
+    let client = crate::bootstrap::ticket_login(
+        &config.proxmox.endpoint,
+        &user,
+        password,
+        config.proxmox.tls_fingerprint.as_deref(),
+        totp,
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("admin login failed: {error}"))?;
+
+    println!("==> deleting token {PVEKUBE_TOKEN_ID}");
+    ignore_missing(client.delete_token(PVEKUBE_USER, PVEKUBE_TOKEN).await)?;
+    println!("==> deleting the ACLs for {PVEKUBE_USER} and {PVEKUBE_TOKEN_ID}");
+    ignore_missing(client.delete_acl("/", PVEKUBE_ROLE, PVEKUBE_TOKEN_ID).await)?;
+    ignore_missing(client.delete_acl("/", PVEKUBE_ROLE, PVEKUBE_USER).await)?;
+    println!("==> deleting user {PVEKUBE_USER}");
+    ignore_missing(client.delete_user(PVEKUBE_USER).await)?;
+    println!("==> deleting role {PVEKUBE_ROLE}");
+    ignore_missing(client.delete_role(PVEKUBE_ROLE).await)?;
+
+    let entry = match &config.proxmox.token_secret {
+        SecretRef::Keyring { keyring } => keyring.clone(),
+        _ => config.cluster.name.clone(),
+    };
+    match crate::secrets::delete_token_secret(&entry) {
+        Ok(()) => println!("keyring entry `{entry}` deleted"),
+        Err(error) => eprintln!("warn: keyring entry `{entry}` not deleted: {error:#}"),
+    }
+    println!("credentials purged");
+    Ok(())
+}
+
+/// Admin login for the purge: `PVE_PASSWORD`/`PVE_TOTP` when set, else a
+/// masked terminal prompt. Without either (and without a TTY) the handbook
+/// tells the operator what to run by hand.
+fn admin_credentials(cluster: &str) -> Result<(String, SecretString, Option<SecretString>)> {
+    let user = std::env::var("PVE_USER")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "root@pam".to_owned());
+    let totp = std::env::var("PVE_TOTP")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(SecretString::from);
+    if let Ok(password) = std::env::var("PVE_PASSWORD")
+        && !password.is_empty()
+    {
+        return Ok((user, SecretString::from(password), totp));
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "purging credentials needs an admin login: set PVE_PASSWORD (and PVE_TOTP when the \
+             account needs one), or run it from a terminal\n\n{}",
+            crate::bootstrap::pveum_handbook(cluster)
+        );
+    }
+    let mut terminal = ratatui::init();
+    let password =
+        pvekube_tui::wizard::prompt_secret(&mut terminal, &format!("Proxmox password for {user}"));
+    let totp = if password.is_some() {
+        pvekube_tui::wizard::prompt_secret(&mut terminal, "TOTP code (Enter to skip)")
+    } else {
+        None
+    };
+    ratatui::restore();
+    match password {
+        Some(password) if !password.is_empty() => Ok((
+            user,
+            SecretString::from(password.to_string()),
+            totp.filter(|code| !code.is_empty())
+                .map(|code| SecretString::from(code.to_string())),
+        )),
+        _ => bail!("cancelled"),
+    }
+}
+
+fn ignore_missing(result: Result<(), pvekube_proxmox::ProxmoxError>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_missing(&error) => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("{error}")),
+    }
+}
+
+/// PVE answers 400/404 with "does not exist" for objects that are already
+/// gone.
+fn is_missing(error: &pvekube_proxmox::ProxmoxError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("does not exist") || text.contains("no such") || text.contains("404")
 }
 
 /// `pvekube scale --add N`: bump `agents.count` in cluster.yaml, snapshot
@@ -304,9 +398,16 @@ pub async fn doctor(config: Option<&ClusterConfig>, home: &Path) -> Result<()> {
                     failures += 1;
                 }
             },
-            SecretRef::Keyring { keyring } => {
-                println!("warn keyring entry {keyring} not checked (keyring support pending)")
-            }
+            SecretRef::Keyring { keyring } => match crate::secrets::read_token_secret(keyring) {
+                Ok(_) => println!(
+                    "ok   keyring entry {keyring} (service {})",
+                    crate::bootstrap::KEYRING_SERVICE
+                ),
+                Err(error) => {
+                    eprintln!("fail keyring entry {keyring}: {error:#}");
+                    failures += 1;
+                }
+            },
         }
 
         // SSH key readable + fingerprint matches?

@@ -16,6 +16,7 @@ anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
 ipnet.workspace = true
+keyring.workspace = true
 minisign-verify.workspace = true
 pvekube-addons.workspace = true
 pvekube-core.workspace = true
@@ -43,8 +44,10 @@ tokio = { workspace = true, features = [
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 minisign.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

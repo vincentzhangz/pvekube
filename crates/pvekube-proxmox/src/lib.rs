@@ -9,10 +9,12 @@ pub mod types;
 
 pub use api::{DOWNLOAD_CONTENT_IMPORT, DownloadUrlRequest, Params, ProxmoxApi};
 pub use client::{Auth, ProxmoxClient, ProxmoxError};
-pub use tls::{normalize_fingerprint, sha256_hex};
+pub use tls::{
+    CaptureVerifier, FingerprintSlot, capture_client_config, normalize_fingerprint, sha256_hex,
+};
 pub use types::{
-    NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, TicketResponse, VmConfig,
-    VmStatus, upid_node,
+    ClusterVm, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, TicketResponse,
+    VmConfig, VmStatus, upid_node,
 };
 
 /// Install the process-wide rustls crypto provider.

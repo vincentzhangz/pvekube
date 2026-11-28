@@ -64,6 +64,89 @@ fn root_store() -> rustls::RootCertStore {
     roots
 }
 
+/// Slot a [`CaptureVerifier`] writes the certificate fingerprint it saw into.
+pub type FingerprintSlot = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+/// Client config that accepts any server certificate and records the leaf
+/// certificate's SHA-256 fingerprint in the canonical hex form.
+///
+/// `init` uses this for the trust-on-first-use probe: connect once, read the
+/// fingerprint out of the returned slot, let the user confirm it, then switch
+/// to [`pinned_client_config`].
+pub fn capture_client_config() -> (rustls::ClientConfig, FingerprintSlot) {
+    let fingerprint: FingerprintSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone().into())
+        .with_safe_default_protocol_versions()
+        .expect("ring provides the default protocol versions")
+        .with_root_certificates(root_store())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
+        .dangerous()
+        .set_certificate_verifier(std::sync::Arc::new(CaptureVerifier::new(
+            fingerprint.clone(),
+        )));
+    (config, fingerprint)
+}
+
+/// Server certificate verifier that accepts the chain unconditionally after
+/// recording the leaf certificate's fingerprint (TOFU probe, never steady
+/// state).
+#[derive(Debug)]
+pub struct CaptureVerifier {
+    fingerprint: FingerprintSlot,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl CaptureVerifier {
+    pub fn new(fingerprint: FingerprintSlot) -> Self {
+        Self {
+            fingerprint,
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for CaptureVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if let Ok(mut slot) = self.fingerprint.lock() {
+            *slot = Some(sha256_hex(end_entity.as_ref()));
+        }
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 /// Server certificate verifier that pins the leaf certificate fingerprint.
 ///
 /// Handshake signature verification still uses the ring provider's
@@ -212,5 +295,39 @@ mod tests {
             rustls::pki_types::UnixTime::now(),
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn capture_verifier_accepts_self_signed_and_records_fingerprint() {
+        let (config, slot) = capture_client_config();
+        assert_eq!(slot.lock().expect("slot").as_deref(), None);
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        // A self-signed certificate has nothing to chain up to; the capture
+        // verifier skips trust and only reports what it saw. Arbitrary DER
+        // bytes stand in for the certificate, as in the pinned-verifier tests.
+        let cert_bytes = vec![0x30u8, 0x82, 0x01, 0x00, 0xde, 0xad];
+        let verifier = CaptureVerifier::new(slot.clone());
+        let cert = rustls::pki_types::CertificateDer::from(cert_bytes.clone());
+        let result = rustls::client::danger::ServerCertVerifier::verify_server_cert(
+            &verifier,
+            &cert,
+            &[],
+            &rustls::pki_types::ServerName::try_from("pve.example.lan".to_owned())
+                .expect("server name"),
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        );
+        assert!(result.is_ok());
+
+        let recorded = slot.lock().expect("slot").clone().expect("fingerprint");
+        assert_eq!(recorded, sha256_hex(&cert_bytes));
+        assert_eq!(
+            normalize_fingerprint(&recorded).expect("canonical form"),
+            recorded
+        );
     }
 }

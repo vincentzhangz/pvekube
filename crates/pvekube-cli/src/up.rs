@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use secrecy::SecretString;
 use tokio_util::sync::CancellationToken;
 
-use pvekube_core::config::{ClusterConfig, SecretRef};
+use pvekube_core::config::ClusterConfig;
 use pvekube_core::events::{EventBus, PhaseEvent};
 use pvekube_core::phase::PhaseRunner;
 use pvekube_core::state::ClusterPaths;
@@ -155,7 +155,7 @@ pub async fn run_up(config_path: &Path, state_dir: Option<&Path>, json_output: b
 
 /// Read-only client construction for the operator machine's API handle.
 fn build_proxmox_client(config: &ClusterConfig) -> Result<ProxmoxClient> {
-    let secret = resolve_token_secret(&config.proxmox.token_secret)?;
+    let secret = crate::secrets::resolve_token_secret(&config.proxmox.token_secret)?;
     let client = ProxmoxClient::with_token_pinned(
         &config.proxmox.endpoint,
         config.proxmox.token_id.clone(),
@@ -163,33 +163,6 @@ fn build_proxmox_client(config: &ClusterConfig) -> Result<ProxmoxClient> {
         config.proxmox.tls_fingerprint.as_deref(),
     )?;
     Ok(client)
-}
-
-/// Token secrets come from env, file, or (later) the OS keyring — never
-/// from the config body.
-fn resolve_token_secret(secret: &SecretRef) -> Result<SecretString> {
-    match secret {
-        SecretRef::Env { env } => {
-            let value = std::env::var(env)
-                .with_context(|| format!("environment variable {env} is not set"))?;
-            if value.is_empty() {
-                bail!("environment variable {env} is empty");
-            }
-            Ok(SecretString::from(value))
-        }
-        SecretRef::File { file } => {
-            let value = std::fs::read_to_string(file)
-                .with_context(|| format!("failed to read token file {}", file.display()))?;
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                bail!("token file {} is empty", file.display());
-            }
-            Ok(SecretString::from(trimmed.to_owned()))
-        }
-        SecretRef::Keyring { .. } => {
-            bail!("keyring token storage is not available yet; use `env` or `file` for tokenSecret")
-        }
-    }
 }
 
 /// Load the cluster's private key (agent fallback) and verify the config
