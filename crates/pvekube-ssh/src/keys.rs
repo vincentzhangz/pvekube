@@ -55,6 +55,74 @@ impl LoadedKey {
     }
 }
 
+/// Everything the wizard's key picker shows about one public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicKeyInfo {
+    pub algorithm: String,
+    pub bits: Option<u32>,
+    pub fingerprint: String,
+    pub comment: String,
+    /// Classification for the picker badge.
+    pub badge: KeyBadge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyBadge {
+    /// Ed25519 or RSA >= 3072.
+    Recommended,
+    /// RSA < 3072 — works but should be replaced.
+    Warning,
+    /// DSA or unparseable — refused.
+    Blocked,
+}
+
+/// Parse an OpenSSH public key line into picker metadata.
+pub fn inspect_public_key(open_ssh_line: &str) -> Result<PublicKeyInfo, SshError> {
+    let line = open_ssh_line.trim();
+    let line = line
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let public = ssh_key::PublicKey::from_openssh(&line).map_err(|error| SshError::KeyDecode {
+        path: std::path::PathBuf::from("<public key>"),
+        message: error.to_string(),
+    })?;
+    let fingerprint = public.fingerprint(HashAlg::Sha256).to_string();
+    let comment = public.comment().to_string();
+    let (algorithm, bits) = match public.key_data() {
+        ssh_key::public::KeyData::Ed25519(_) => ("ed25519".to_owned(), Some(256)),
+        ssh_key::public::KeyData::Rsa(rsa) => {
+            let bits = rsa.n().as_bytes().len().saturating_sub(1) * 8; // strip sign byte
+            ("rsa".to_owned(), Some(bits as u32))
+        }
+        ssh_key::public::KeyData::Dsa(_) => ("dsa".to_owned(), None),
+        ssh_key::public::KeyData::Ecdsa(ecdsa) => {
+            // P-256 is the only curve ssh-key supports here.
+            let bits = match ecdsa.curve() {
+                ssh_key::EcdsaCurve::NistP256 => 256,
+                ssh_key::EcdsaCurve::NistP384 => 384,
+                ssh_key::EcdsaCurve::NistP521 => 521,
+            };
+            ("ecdsa".to_owned(), Some(bits))
+        }
+        _ => ("unknown".to_owned(), None),
+    };
+    let badge = match (algorithm.as_str(), bits) {
+        ("dsa", _) | ("unknown", _) => KeyBadge::Blocked,
+        ("rsa", Some(b)) if b < 3072 => KeyBadge::Warning,
+        ("ed25519", _) | ("rsa", _) => KeyBadge::Recommended,
+        _ => KeyBadge::Warning,
+    };
+    Ok(PublicKeyInfo {
+        algorithm,
+        bits,
+        fingerprint,
+        comment,
+        badge,
+    })
+}
+
 /// Fingerprint (`SHA256:...`) of an OpenSSH public key line, for verifying
 /// the stored fingerprint still matches the key file.
 pub fn public_key_fingerprint(open_ssh_line: &str) -> Result<String, SshError> {

@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 pvekube-core.workspace = true
+pvekube-ssh.workspace = true
 ratatui = { workspace = true, features = ["crossterm"] }
 tokio.workspace = true
 

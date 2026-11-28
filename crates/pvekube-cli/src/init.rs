@@ -253,6 +253,101 @@ fn expand_home(path: &Path) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+/// Run the interactive wizard on the terminal; returns the selection for
+/// the CLI to turn into options (None when cancelled).
+pub fn run_wizard() -> Result<pvekube_tui::wizard::InitSelection> {
+    let choices = pvekube_tui::wizard::discover_ssh_keys(default_ssh_dir());
+    let mut terminal = ratatui::init();
+    let state = pvekube_tui::wizard::WizardState::new(&choices);
+    let result = pvekube_tui::wizard::run(&mut terminal, state);
+    ratatui::restore();
+    Ok(result)
+}
+
+fn default_ssh_dir() -> std::path::PathBuf {
+    std::env::home_dir()
+        .map(|home| home.join(".ssh"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".ssh"))
+}
+
+/// Build options from a wizard selection, generating a dedicated key when
+/// the user picked the generate option (via system ssh-keygen).
+pub fn options_from_selection(selection: &pvekube_tui::wizard::InitSelection) -> InitOptions {
+    let ssh_private_key = if selection.generate_key {
+        generate_cluster_key(&selection.cluster_name)
+            .unwrap_or_else(|| std::path::PathBuf::from("~/.ssh/id_ed25519"))
+    } else {
+        std::path::PathBuf::from(selection.ssh_key_path.clone())
+    };
+    let gateway: Ipv4Addr = selection
+        .gateway
+        .parse()
+        .unwrap_or(Ipv4Addr::new(192, 168, 10, 1));
+    InitOptions {
+        cluster_name: selection.cluster_name.clone(),
+        endpoint: selection.endpoint.clone(),
+        token_id: selection.token_id.clone(),
+        token_secret_env: selection.token_secret_env.clone(),
+        tls_fingerprint: selection.tls_fingerprint.clone(),
+        storage: selection.storage.clone(),
+        bridge: selection.bridge.clone(),
+        proxmox_nodes: selection.pve_nodes.clone(),
+        distro: Distro::Debian, // refined below from os_selection
+        os_version: String::new(),
+        arch: Arch::Amd64,
+        template_vmid: 9000,
+        cidr: selection.cidr.clone(),
+        gateway,
+        dns: Vec::new(),
+        api_vip: selection.api_vip.as_deref().and_then(|ip| ip.parse().ok()),
+        server_count: selection.servers,
+        agent_count: selection.agents,
+        ssh_private_key,
+        output: None,
+    }
+    .with_os_selection(&selection.os_selection)
+}
+
+impl InitOptions {
+    fn with_os_selection(mut self, selection: &str) -> Self {
+        // "debian 12 [supported]" → distro debian, version 12
+        let mut parts = selection.split_whitespace();
+        if let Some(distro) = parts.next()
+            && let Ok(distro) = distro.parse::<Distro>()
+        {
+            self.distro = distro;
+        }
+        if let Some(version) = parts.next() {
+            self.os_version = version.to_owned();
+        }
+        self
+    }
+}
+
+/// Generate a dedicated ed25519 key via system ssh-keygen under the
+/// cluster's state dir.
+fn generate_cluster_key(cluster_name: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::home_dir()?;
+    let dir = home
+        .join(".pvekube")
+        .join("clusters")
+        .join(cluster_name)
+        .join("ssh");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join("cluster_ed25519");
+    if path.exists() {
+        return Some(path);
+    }
+    let status = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-q", "-f"])
+        .arg(&path)
+        .arg("-C")
+        .arg(format!("pvekube-{cluster_name}"))
+        .status()
+        .ok()?;
+    if status.success() { Some(path) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,7 @@ pvekube-k3s.workspace = true
 pvekube-proxmox.workspace = true
 pvekube-ssh.workspace = true
 pvekube-tui.workspace = true
+ratatui.workspace = true
 reqwest.workspace = true
 semver.workspace = true
 secrecy.workspace = true
@@ -32,7 +33,4 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-pvekube-k3s.workspace = true
 tempfile.workspace = true
-pvekube-proxmox.workspace = true
-secrecy.workspace = true

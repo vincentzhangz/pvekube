@@ -2470,6 +2470,7 @@ dependencies = [
  "pvekube-proxmox",
  "pvekube-ssh",
  "pvekube-tui",
+ "ratatui",
  "reqwest",
  "secrecy",
  "semver",
@@ -2557,6 +2558,7 @@ name = "pvekube-tui"
 version = "0.1.0"
 dependencies = [
  "pvekube-core",
+ "pvekube-ssh",
  "ratatui",
  "tokio",
 ]

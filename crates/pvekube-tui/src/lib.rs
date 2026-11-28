@@ -2,6 +2,8 @@
 //! and live log lines, a status dashboard, and a plain fallback. The TUI
 //! is a pure subscriber to the core event stream (PRD section 7.7).
 
+pub mod wizard;
+
 use std::time::Duration;
 
 use pvekube_core::events::{EventBus, PhaseEvent, PhaseId, PhaseOutcome};

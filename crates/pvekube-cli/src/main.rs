@@ -104,9 +104,13 @@ enum AddonsCommand {
 /// Arguments for `pvekube init` (headless config generation).
 #[derive(Debug, clap::Args)]
 struct InitArgs {
-    /// Cluster name (DNS label)
+    /// Run the interactive wizard instead of flags (default on a TTY when
+    /// required flags are missing)
     #[arg(long)]
-    name: String,
+    wizard: bool,
+    /// Cluster name (DNS label; required outside the wizard)
+    #[arg(long)]
+    name: Option<String>,
     /// Proxmox API endpoint, e.g. https://pve.example.lan:8006
     #[arg(long)]
     endpoint: String,
@@ -168,7 +172,7 @@ struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Generate a validated cluster.yaml (headless form of the wizard)
+    /// Generate a validated cluster.yaml (interactive wizard on a TTY)
     Init(Box<InitArgs>),
     /// Inspect config history, diff, roll back, or migrate schema
     Config {
@@ -219,6 +223,9 @@ enum Command {
         /// Proceed without a confirmation listing
         #[arg(long)]
         yes: bool,
+        /// List what would be destroyed without connecting to Proxmox
+        #[arg(long)]
+        dry_run: bool,
         /// Path to cluster.yaml (overrides --config)
         #[arg(long, short)]
         config: Option<PathBuf>,
@@ -243,6 +250,9 @@ enum Command {
         /// Proceed without confirmation
         #[arg(long)]
         yes: bool,
+        /// Show the node order and target without connecting
+        #[arg(long)]
+        dry_run: bool,
         /// Path to cluster.yaml (overrides --config)
         #[arg(long, short)]
         config: Option<PathBuf>,
@@ -278,6 +288,9 @@ enum Command {
         /// Emit phase log lines as JSON
         #[arg(long)]
         json: bool,
+        /// Preview everything that would happen without touching Proxmox
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Print the CLI version and pinned component versions
     Version {
@@ -319,6 +332,7 @@ mod config_cmd;
 mod day2;
 mod init;
 mod kubeconfig_cmd;
+mod preview;
 mod self_cmd;
 mod up;
 
@@ -365,8 +379,22 @@ fn run(cli: Cli) -> Result<ExitCode> {
             plan(&path, cli.state_dir.as_deref(), json)
         }
         Command::Init(args) => {
+            let interactive = args.wizard
+                || (args.name.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()));
+            if interactive {
+                let selection = init::run_wizard()?;
+                if selection.cancelled {
+                    eprintln!("cancelled");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                let options = init::options_from_selection(&selection);
+                init::run_init(&options, cli.state_dir.as_deref())?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let options = init::InitOptions {
-                cluster_name: args.name,
+                cluster_name: args
+                    .name
+                    .context("--name is required (or run the wizard on a TTY / pass --wizard)")?,
                 endpoint: args.endpoint,
                 token_id: args.token_id,
                 token_secret_env: args.token_secret_env,
@@ -464,8 +492,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Down {
             include_template,
             yes,
+            dry_run,
             config,
         } => {
+            if dry_run {
+                let (cluster_config, paths) =
+                    config_paths(config.or(cli.config).as_deref(), cli.state_dir.as_deref())?;
+                preview::down_preview(&cluster_config, &paths)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let (cluster_config, _paths, client, _plan) = runtime_block_on(day2::load_context(
                 config.or(cli.config).as_deref(),
                 cli.state_dir.as_deref(),
@@ -516,7 +551,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 anyhow::bail!("pass --add <n> or --remove <node>");
             }
         }
-        Command::Upgrade { yes, config } => {
+        Command::Upgrade {
+            yes,
+            dry_run,
+            config,
+        } => {
+            if dry_run {
+                let (cluster_config, paths) =
+                    config_paths(config.or(cli.config).as_deref(), cli.state_dir.as_deref())?;
+                preview::upgrade_preview(&cluster_config, &paths)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let (cluster_config, paths, _client, _plan) = runtime_block_on(day2::load_context(
                 config.or(cli.config).as_deref(),
                 cli.state_dir.as_deref(),
@@ -608,8 +653,17 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Up { config, json } => {
+        Command::Up {
+            config,
+            json,
+            dry_run,
+        } => {
             let path = config.or(cli.config).context("--config is required")?;
+            if dry_run {
+                let (cluster_config, paths) = config_paths(Some(&path), cli.state_dir.as_deref())?;
+                preview::up_preview(&cluster_config, &paths, json)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
             runtime.block_on(up::run_up(&path, cli.state_dir.as_deref(), json))?;
             Ok(ExitCode::SUCCESS)

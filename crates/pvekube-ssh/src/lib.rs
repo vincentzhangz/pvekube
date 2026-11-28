@@ -14,7 +14,10 @@ use std::path::Path;
 use async_trait::async_trait;
 
 pub use error::SshError;
-pub use keys::{LoadedKey, fingerprints_match, load_private_key, public_key_fingerprint};
+pub use keys::{
+    KeyBadge, LoadedKey, PublicKeyInfo, fingerprints_match, inspect_public_key, load_private_key,
+    public_key_fingerprint,
+};
 pub use known_hosts::{HostKeyDecision, KnownHosts};
 pub use session::{ConnectOptions, ExecOutput, HostKeyEvent, SshAuth, SshSession, SshTarget};
 
