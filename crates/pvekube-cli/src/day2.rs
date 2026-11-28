@@ -310,8 +310,7 @@ pub fn images_list(json_output: bool) {
                 .expect("catalog is JSON-serializable")
         );
     } else {
-        let (distro, version, status, pinned) =
-            ("DISTRO", "VERSION", "STATUS", "PINNED IMAGES");
+        let (distro, version, status, pinned) = ("DISTRO", "VERSION", "STATUS", "PINNED IMAGES");
         println!("{distro:<12} {version:<8} {status:<12} {pinned}");
         for image in pvekube_core::catalog::OS_CATALOG {
             let status = match image.status {

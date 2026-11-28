@@ -27,6 +27,42 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+enum ConfigCommand {
+    /// List history snapshots (newest first)
+    History,
+    /// Diff the current config against a snapshot (index or hash prefix)
+    Diff {
+        /// Snapshot selector (0 = newest)
+        #[arg(long)]
+        snapshot: String,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Restore a snapshot, re-stamp it, and save the current as new history
+    Rollback {
+        /// Snapshot selector (0 = newest)
+        #[arg(long)]
+        snapshot: String,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+    /// Forward-only schema migration (no-op on current schema)
+    Migrate {
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SelfCommand {
+    /// Compare the running version against GitHub releases
+    Check,
+}
+
+#[derive(Debug, Subcommand)]
 enum AddonsCommand {
     /// Show known addons and their enabled state
     List,
@@ -134,6 +170,17 @@ struct InitArgs {
 enum Command {
     /// Generate a validated cluster.yaml (headless form of the wizard)
     Init(Box<InitArgs>),
+    /// Inspect config history, diff, roll back, or migrate schema
+    Config {
+        #[command(subcommand)]
+        command: ConfigCommand,
+    },
+    /// Check for a newer pvekube release
+    #[command(name = "self")]
+    SelfCheck {
+        #[command(subcommand)]
+        command: SelfCommand,
+    },
     /// Diagnose the local environment and cluster prerequisites
     Doctor {
         /// Path to cluster.yaml (optional; enables cluster checks)
@@ -253,9 +300,11 @@ enum Command {
 }
 
 mod addons_cmd;
+mod config_cmd;
 mod day2;
 mod init;
 mod kubeconfig_cmd;
+mod self_cmd;
 mod up;
 
 fn main() -> ExitCode {
@@ -334,6 +383,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
             init::run_init(&options, cli.state_dir.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Config { command } => match command {
+            ConfigCommand::History => {
+                let (config, paths) =
+                    config_paths(cli.config.as_deref(), cli.state_dir.as_deref())?;
+                config_cmd::history(&paths)?;
+                let _ = config;
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCommand::Diff { snapshot, config } => {
+                let (cluster_config, paths) =
+                    config_paths(config.or(cli.config).as_deref(), cli.state_dir.as_deref())?;
+                let snapshot_path = config_cmd::resolve_snapshot(&paths, &snapshot)?;
+                config_cmd::diff(&paths.config, &snapshot_path)?;
+                let _ = cluster_config;
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCommand::Rollback { snapshot, config } => {
+                let (_cluster_config, paths) =
+                    config_paths(config.or(cli.config).as_deref(), cli.state_dir.as_deref())?;
+                config_cmd::rollback(&paths, &paths.config, &snapshot)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            ConfigCommand::Migrate { config } => {
+                let path = config.or(cli.config).context("--config is required")?;
+                config_cmd::migrate(&path)?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::SelfCheck { command } => match command {
+            SelfCommand::Check => {
+                runtime_block_on(self_cmd::check())?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Doctor { config } => {
             let cluster = match config.or(cli.config).as_deref() {
                 Some(path) => Some(
@@ -483,6 +566,18 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn config_paths(
+    config: Option<&std::path::Path>,
+    state_dir: Option<&std::path::Path>,
+) -> Result<(pvekube_core::ClusterConfig, pvekube_core::ClusterPaths)> {
+    let cluster_config = load_config_or_fail(config)?;
+    let home = state_dir
+        .map(|dir| dir.to_owned())
+        .unwrap_or_else(pvekube_core::home_dir);
+    let paths = pvekube_core::ClusterPaths::new(&home, &cluster_config.cluster.name)?;
+    Ok((cluster_config, paths))
 }
 
 fn runtime_block_on<T>(future: impl std::future::Future<Output = T>) -> T {
