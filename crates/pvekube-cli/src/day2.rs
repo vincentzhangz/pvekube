@@ -123,6 +123,105 @@ pub async fn down(
     Ok(())
 }
 
+/// `pvekube scale --add N`: bump `agents.count` in cluster.yaml, snapshot
+/// the old config, and show the plan delta. Reconciliation is `up`.
+pub fn scale_add(
+    config_path: &Path,
+    paths: &ClusterPaths,
+    count: u16,
+    identity: &pvekube_core::WriterIdentity,
+) -> Result<()> {
+    let mut config = pvekube_core::from_path(config_path)
+        .with_context(|| format!("failed to load {}", config_path.display()))?;
+    let old_count = config.agents.count.unwrap_or(0);
+    let new_count = old_count + count;
+    config.agents.count = Some(new_count);
+    let report =
+        pvekube_core::write_cluster_config(config_path, &paths.history_dir, &mut config, identity)?;
+    println!("agents: {old_count} → {new_count}");
+    println!("config hash: {}", report.content_hash);
+    println!(
+        "run `pvekube plan -c {}` to preview, then `pvekube up -c {}` to create them",
+        config_path.display(),
+        config_path.display()
+    );
+    Ok(())
+}
+
+/// `pvekube scale --remove NAME`: drain the agent and destroy its VM.
+pub async fn scale_remove(
+    config: &ClusterConfig,
+    client: &Arc<dyn ProxmoxApi>,
+    state: &mut pvekube_core::ClusterState,
+    paths: &ClusterPaths,
+    node_name: &str,
+    yes: bool,
+) -> Result<()> {
+    let Some(record) = state.nodes.get(node_name).cloned() else {
+        bail!("node {node_name} is not recorded in this cluster's state");
+    };
+    if !yes {
+        println!(
+            "this will drain and DESTROY {node_name} (vmid {} on {}); pass --yes to confirm",
+            record.vmid, record.proxmox_node
+        );
+        return Ok(());
+    }
+    // Drain via the cluster's own kubectl through an SSH session is the
+    // same trick `upgrade` uses; here we do it through the node itself.
+    let session = connect_to(config, &record.ip.to_string()).await?;
+    let drain = session
+        .exec(&format!(
+            "sudo -n k3s kubectl drain {node_name} --ignore-daemonsets --delete-emptydir-data --force"
+        ))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if !drain.success() {
+        bail!("drain failed: {}", drain.stderr);
+    }
+    println!("==> destroying {node_name}");
+    if let Ok(upid) = client.stop_qemu(&record.proxmox_node, record.vmid).await {
+        let _ = client.wait_task(&upid, Duration::from_secs(300)).await;
+    }
+    let upid = client
+        .delete_qemu(&record.proxmox_node, record.vmid)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    client
+        .wait_task(&upid, Duration::from_secs(300))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+
+    // Remove the node record from k8s and from state.
+    let delete = session
+        .exec(&format!("sudo -n k3s kubectl delete node {node_name}"))
+        .await
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if !delete.success() {
+        println!("warn kubectl delete node: {}", delete.stderr);
+    }
+    state.nodes.remove(node_name);
+    pvekube_core::save_cluster_state(&paths.state, state)?;
+    println!("done (config still lists it — remove the agent entry from cluster.yaml)");
+    Ok(())
+}
+
+async fn connect_to(
+    config: &ClusterConfig,
+    host: &str,
+) -> Result<Box<dyn pvekube_ssh::RemoteExec>, anyhow::Error> {
+    let auth = crate::up::build_ssh_auth(config)?;
+    let (session, _) = pvekube_ssh::SshSession::connect(pvekube_ssh::ConnectOptions {
+        target: pvekube_ssh::SshTarget::new(config.ssh.user.clone(), host.to_owned(), 22),
+        auth,
+        known_hosts: pvekube_ssh::KnownHosts::at(pvekube_core::home_dir().join("known_hosts")),
+        connect_timeout: Duration::from_secs(15),
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(Box::new(session))
+}
+
 /// `pvekube status --json`: VM ownership and cluster state summary.
 pub fn status_summary(
     config: &ClusterConfig,

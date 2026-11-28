@@ -223,6 +223,21 @@ enum Command {
         #[arg(long, short)]
         config: Option<PathBuf>,
     },
+    /// Add or remove agent nodes
+    Scale {
+        /// Number of agents to add
+        #[arg(long)]
+        add: Option<u16>,
+        /// Agent node name to remove (drain + destroy)
+        #[arg(long)]
+        remove: Option<String>,
+        /// Proceed without confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Path to cluster.yaml (overrides --config)
+        #[arg(long, short)]
+        config: Option<PathBuf>,
+    },
     /// Rolling k3s upgrade to the configured version
     Upgrade {
         /// Proceed without confirmation
@@ -466,6 +481,40 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 yes,
             ))?;
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Scale {
+            add,
+            remove,
+            yes,
+            config,
+        } => {
+            let path = config.or(cli.config).context("--config is required")?;
+            let home = cli.state_dir.clone().unwrap_or_else(pvekube_core::home_dir);
+            let cluster_config = load_config_or_fail(Some(&path))?;
+            let paths = pvekube_core::ClusterPaths::new(&home, &cluster_config.cluster.name)?;
+            let identity = pvekube_core::WriterIdentity {
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                commit: option_env!("PVEKUBE_GIT_COMMIT").map(str::to_owned),
+            };
+            if let Some(count) = add {
+                day2::scale_add(&path, &paths, count, &identity)?;
+                Ok(ExitCode::SUCCESS)
+            } else if let Some(node) = remove {
+                let (_cluster_config, _paths, client, _plan) =
+                    runtime_block_on(day2::load_context(Some(&path), cli.state_dir.as_deref()))?;
+                let mut state = pvekube_core::load_cluster_state(&paths.state)?;
+                runtime_block_on(day2::scale_remove(
+                    &cluster_config,
+                    &client,
+                    &mut state,
+                    &paths,
+                    &node,
+                    yes,
+                ))?;
+                Ok(ExitCode::SUCCESS)
+            } else {
+                anyhow::bail!("pass --add <n> or --remove <node>");
+            }
         }
         Command::Upgrade { yes, config } => {
             let (cluster_config, paths, _client, _plan) = runtime_block_on(day2::load_context(
