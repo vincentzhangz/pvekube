@@ -17,14 +17,16 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 authors = ["pvekube contributors"]
+# cargo-dist needs the release repository URL.
+repository = "https://github.com/vincentzhangz/pvekube"
 
 [workspace.dependencies]
-pvekube-core = { path = "crates/pvekube-core" }
-pvekube-proxmox = { path = "crates/pvekube-proxmox" }
-pvekube-ssh = { path = "crates/pvekube-ssh" }
-pvekube-tui = { path = "crates/pvekube-tui" }
-pvekube-k3s = { path = "crates/pvekube-k3s" }
-pvekube-addons = { path = "crates/pvekube-addons" }
+pvekube-core = { path = "crates/pvekube-core", version = "0.1.0" }
+pvekube-proxmox = { path = "crates/pvekube-proxmox", version = "0.1.0" }
+pvekube-ssh = { path = "crates/pvekube-ssh", version = "0.1.0" }
+pvekube-tui = { path = "crates/pvekube-tui", version = "0.1.0" }
+pvekube-k3s = { path = "crates/pvekube-k3s", version = "0.1.0" }
+pvekube-addons = { path = "crates/pvekube-addons", version = "0.1.0" }
 
 anyhow = "1.0.105"
 flate2 = "1.1.11"

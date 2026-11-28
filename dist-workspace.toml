@@ -9,6 +9,10 @@ installers = ["shell"]
 packages = ["pvekube-cli"]
 # `self update` extracts .tar.gz; keep the release archives in that format.
 unix-archive = ".tar.gz"
+# Sign cargo-dist's unified sha256.sum after the release is published, so
+# `pvekube self update` has a signature to verify.
+post-announce-jobs = ["./sign-release"]
+github-custom-job-permissions = { "sign-release" = { contents = "write" } }
 targets = [
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",

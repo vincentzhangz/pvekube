@@ -1,0 +1,59 @@
+name: Sign release checksums
+# Custom post-announce job (see `post-announce-jobs` in dist-workspace.toml):
+# `pvekube self update` trusts exactly one signature, over cargo-dist's
+# unified `sha256.sum`, so this job signs that file with the release key and
+# uploads `sha256.sum.minisig` next to it.
+#
+# The private key lives in the `release` environment secret
+# MINISIGN_SECRET_KEY; the matching public key is committed at
+# crates/pvekube-cli/assets/minisign.pub (embedded in the binary).
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+jobs:
+  sign-release:
+    runs-on: ubuntu-22.04
+    # Environment-scoped so the signing secret is only readable here.
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Install minisign
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+      - name: Write the release key
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MINISIGN_SECRET_KEY}" ]; then
+            echo "::error::the release environment secret MINISIGN_SECRET_KEY is not set"
+            exit 1
+          fi
+          install -d -m 700 "$HOME/.minisign"
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" >"$HOME/.minisign/pvekube.key"
+          chmod 600 "$HOME/.minisign/pvekube.key"
+      - name: Sign sha256.sum and upload the signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PLAN: ${{ inputs.plan }}
+        run: |
+          set -euo pipefail
+          TAG=$(printf '%s' "${PLAN}" | jq -r '.announcement_tag')
+          if [ -z "${TAG}" ] || [ "${TAG}" = "null" ]; then
+            echo "::error::the plan carries no announcement tag"
+            exit 1
+          fi
+          echo "signing the checksums of ${TAG}"
+          gh release download "${TAG}" --pattern sha256.sum --dir .
+          minisign -S -s "$HOME/.minisign/pvekube.key" -m sha256.sum
+          test -s sha256.sum.minisig
+          gh release upload "${TAG}" sha256.sum.minisig --clobber
+          echo "uploaded sha256.sum.minisig for ${TAG}"

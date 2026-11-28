@@ -22,8 +22,9 @@ pub const GLOBAL_CONFIG_FILE: &str = "config.yaml";
 /// Public GitHub API base used when `update.apiUrl` is unset.
 pub const DEFAULT_API_URL: &str = "https://api.github.com";
 
-/// Release repository used when `update.source` is unset.
-pub const DEFAULT_SOURCE: &str = "pvekube/pvekube";
+/// Release repository used when `update.source` is unset. cargo-dist publishes
+/// from the repository URL in `Cargo.toml`, so the two must agree.
+pub const DEFAULT_SOURCE: &str = "vincentzhangz/pvekube";
 
 fn default_true() -> bool {
     true
