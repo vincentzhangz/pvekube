@@ -67,9 +67,13 @@ jobs:
         run: |
           CLI=target/x86_64-unknown-linux-musl/release/pvekube
           PROBE=target/x86_64-unknown-linux-musl/release/examples/size_probe
+          echo "cli: $(file "$CLI")"
+          echo "probe: $(file "$PROBE")"
           strip "$CLI" "$PROBE"
-          file "$CLI" | grep -q "statically linked"
-          file "$PROBE" | grep -q "statically linked"
+          # Ubuntu's file(1) reports rustc's static PIE musl binaries as
+          # "static-pie linked", not "statically linked".
+          file "$CLI" | grep -Eq 'statically linked|static-pie linked'
+          file "$PROBE" | grep -Eq 'statically linked|static-pie linked'
           CLI_SIZE=$(stat -c%s "$CLI"); echo "cli size=$CLI_SIZE"
           PROBE_SIZE=$(stat -c%s "$PROBE"); echo "probe size=$PROBE_SIZE"
           test "$CLI_SIZE" -lt 15728640
