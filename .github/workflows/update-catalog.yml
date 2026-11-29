@@ -10,7 +10,7 @@ jobs:
   catalog:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Refresh catalog data (k3s/Istio/MetalLB/kube-vip/OS images)
         run: cargo run -p xtask -- update-catalog
         env:
