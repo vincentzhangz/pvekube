@@ -1,55 +1,91 @@
 # pvekube
 
-Provision Proxmox VMs, install k3s, and configure MetalLB + Istio from one Rust binary.
+pvekube provisions Proxmox VMs, installs k3s, and configures MetalLB and Istio from one static binary.
 
-Status: alpha. All commands are implemented and unit-tested; the pipeline
-(Template → VMs → SSH → OS prep → k3s → kubeconfig) is exercised against
-mocks and needs a lab run against a real Proxmox host before 1.0.
+You describe a cluster in `cluster.yaml`. `pvekube up` creates the VMs, prepares the guest OS, installs k3s, and writes a kubeconfig. Later commands scale, upgrade, and tear that cluster down. The Proxmox token secret stays in the OS keyring or an environment variable. It is not written into the config file.
 
-## What works today
+**Status: 0.1.0, alpha.** The commands are implemented and covered by unit tests and mocked API runs. They have not yet been proven against a real Proxmox host. Treat a lab cluster as the first real test.
+
+## Install
+
+The release archive is a `.tar.gz` plus a shell installer. On Linux (musl) and macOS:
 
 ```sh
-pvekube init --name lab --endpoint https://pve:8006 --pve-nodes pve1,pve2,pve3
-pvekube validate -c ~/.pvekube/clusters/lab/cluster.yaml
-pvekube plan -c ~/.pvekube/clusters/lab/cluster.yaml
-pvekube up -c ~/.pvekube/clusters/lab/cluster.yaml          # TUI on a TTY, plain logs otherwise
-pvekube status -c ~/.pvekube/clusters/lab/cluster.yaml
-pvekube kubeconfig print
-pvekube addons list                                          # then apply/status against the live cluster
-pvekube images list
-pvekube scale --add 2
-pvekube upgrade --yes
-pvekube down --yes
-pvekube doctor
-pvekube config history | diff --snapshot 0 | rollback --snapshot 0 | migrate
-pvekube self check
-pvekube ssh --node k3s-server-1
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/vincentzhangz/pvekube/releases/latest/download/pvekube-cli-installer.sh | sh
 ```
 
-Highlights: strict config schema v1 with content-hash stamping and history
-snapshots; offline validator (CIDR overlaps, compatibility matrix, catalog);
-mockable Proxmox API client with TLS fingerprint pinning and bootstrap ticket
-login; russh transport with TOFU host keys; phase runner with retries,
-timeouts, cancellation, and resume; MetalLB/Istio via pinned HelmChart CRs
-applied with server-side apply and webhook retries; HA servers joining an
-embedded-etcd seed plus kube-vip; signed-artifact-ready self check.
+`pvekube self update` installs a later release only after the checksum file verifies against the minisign public key embedded in the binary.
+
+To build from source you need Rust 1.100 or newer:
+
+```sh
+cargo install --path crates/pvekube-cli
+```
+
+## Quick start
+
+`init` writes a validated `cluster.yaml`. On a terminal it can walk through the choices. Headless mode takes flags:
+
+```sh
+pvekube init --name lab --endpoint https://pve.example.lan:8006 --pve-nodes pve1,pve2,pve3
+pvekube validate -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube plan -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube up -c ~/.pvekube/clusters/lab/cluster.yaml
+```
+
+`up` shows a TUI on a terminal and plain logs otherwise. It is resumable: a failed run continues from the last finished phase. `up --dry-run` prints the plan without contacting Proxmox.
+
+Pass `--bootstrap` on `init` to create a dedicated Proxmox user and API token and store the secret in the OS keyring. The password is read from `PVE_PASSWORD` and is not saved.
+
+Global flags: `--config` / `-c` for `cluster.yaml`, `--state-dir` (default `~/.pvekube`, or `PVEKUBE_HOME`), and `--log-level` (or `RUST_LOG`).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `init` | Write a validated `cluster.yaml` |
+| `validate` | Check the config offline (schema, CIDRs, catalog) |
+| `plan` | Print the nodes that would be provisioned |
+| `up` | Create VMs and install k3s |
+| `status` | Show VM ownership and cluster state |
+| `kubeconfig --print` | Print the admin kubeconfig (`--refetch`, `--merge`) |
+| `addons list\|apply\|status` | MetalLB and Istio on the live cluster |
+| `images list\|pull\|rebuild` | OS catalog and golden templates |
+| `scale --add N` | Add agents, or change the server set |
+| `upgrade` | Roll k3s to the configured version |
+| `down` | Destroy VMs owned by this cluster |
+| `doctor` | Check the local machine and, with `--config`, the cluster |
+| `ssh --node NAME` | Open an SSH session to a node |
+| `k9s` | Launch [k9s](https://github.com/derailed/k9s) against the cluster kubeconfig |
+| `config history\|diff\|rollback\|migrate` | Inspect and restore config snapshots |
+| `self check\|update\|rollback` | Compare, install, or undo a signed release |
+| `version` | Print the CLI version and pinned component versions |
+| `schema` | Print the JSON Schema for `cluster.yaml` |
+
+Run `pvekube <command> --help` for flags.
 
 ## Layout
 
-| Crate | Purpose |
+| Crate | Role |
 |---|---|
-| `pvekube-core` | Config, validation, catalog, shared domain types |
-| `pvekube-proxmox` | Proxmox API client |
-| `pvekube-ssh` | SSH exec and file transfer |
-| `pvekube-k3s` | k3s install/join/upgrade and node operations |
-| `pvekube-addons` | MetalLB and Istio addons |
-| `pvekube-tui` | ratatui views over the event stream |
-| `pvekube-cli` | clap entrypoint and wiring |
+| `pvekube-core` | Config schema, validation, catalog, shared types |
+| `pvekube-proxmox` | Proxmox API client (rustls, TLS fingerprint pinning) |
+| `pvekube-ssh` | SSH execution and file transfer |
+| `pvekube-k3s` | k3s install, join, and upgrade |
+| `pvekube-addons` | MetalLB and Istio |
+| `pvekube-tui` | Terminal UI over the phase event stream |
+| `pvekube-cli` | `pvekube` binary |
 
-## Docs
+## Development
 
-- [PRD](PRD.md)
-- [ADRs](docs/adr/)
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo deny check
+```
+
+CI runs those checks, plus a static musl build. Architecture decisions are in [docs/adr](docs/adr/).
 
 ## License
 
