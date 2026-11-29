@@ -13,6 +13,8 @@ static musl size, and makes cross-compilation harder.
 - `reqwest` uses `default-features = false` with `rustls-no-provider`.
 - `kube` uses `default-features = false` with `client`, `rustls-tls`, `ring`,
   and `webpki-roots`.
+- `russh` uses `default-features = false` with `flate2`, `ring`, and `rsa`
+  (its default `aws-lc-rs` feature is off).
 - The process installs `rustls::crypto::ring::default_provider()` once at
   startup, in `pvekube-proxmox::ensure_crypto_provider()` and
   `pvekube-k3s::ensure_crypto_provider()`.
