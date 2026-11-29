@@ -51,6 +51,8 @@ jobs:
       - name: Sign sha256.sum and upload the signature
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # This job does not check out the repo, so gh cannot discover it from git.
+          GH_REPO: ${{ github.repository }}
           PLAN: ${{ inputs.plan }}
         run: |
           set -euo pipefail
@@ -60,8 +62,9 @@ jobs:
             exit 1
           fi
           echo "signing the checksums of ${TAG}"
-          gh release download "${TAG}" --pattern sha256.sum --dir .
-          minisign -S -s "$HOME/.minisign/pvekube.key" -m sha256.sum
+          gh release download "${TAG}" --repo "$GH_REPO" --pattern sha256.sum --dir .
+          # The release key is encrypted with an empty password.
+          printf '\n' | minisign -S -s "$HOME/.minisign/pvekube.key" -m sha256.sum
           test -s sha256.sum.minisig
-          gh release upload "${TAG}" sha256.sum.minisig --clobber
+          gh release upload "${TAG}" sha256.sum.minisig --repo "$GH_REPO" --clobber
           echo "uploaded sha256.sum.minisig for ${TAG}"
