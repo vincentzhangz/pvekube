@@ -266,6 +266,7 @@ pub(crate) async fn build_template_context(
     config_path: &Path,
     state_dir: Option<&Path>,
     image_file: Option<std::path::PathBuf>,
+    password_auth: bool,
 ) -> Result<TemplateRun> {
     let config = pvekube_core::from_path(config_path)
         .with_context(|| format!("failed to load {}", config_path.display()))?;
@@ -286,7 +287,20 @@ pub(crate) async fn build_template_context(
     let state = pvekube_core::load_cluster_state(&paths.state)?;
     let plan = pvekube_core::build_plan(&config, &state.agent_assignments())
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let proxmox = build_proxmox_client(&config)?;
+    let proxmox = if password_auth {
+        let (user, password, totp) = crate::day2::admin_credentials(&config.cluster.name)?;
+        ProxmoxClient::bootstrap_ticket(
+            &config.proxmox.endpoint,
+            &user,
+            password,
+            totp,
+            config.proxmox.tls_fingerprint.as_deref(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("Proxmox login failed: {error}"))?
+    } else {
+        build_proxmox_client(&config)?
+    };
     let ssh_auth = crate::keyload::load_cluster_key(&config).await?;
     let known_hosts = pvekube_ssh::KnownHosts::at(home.join("known_hosts"));
     let pve_factory: Arc<dyn SshSessionFactory> = Arc::new(RusshSessionFactory {

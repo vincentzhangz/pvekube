@@ -93,8 +93,8 @@ pub async fn down(
         strays = down_orphans(&listed, state, &config.cluster.name, include_template);
         if !strays.is_empty() {
             println!(
-                "orphan VMs (tagged pvekube, cluster={}):",
-                config.cluster.name
+                "orphan VMs (tagged pvekube, {}):",
+                pvekube_k3s::params::cluster_tag(&config.cluster.name)
             );
             for vm in &strays {
                 println!("  {:<24} vmid {} on {}", vm.name, vm.vmid, vm.node);
@@ -182,14 +182,19 @@ pub(crate) fn down_orphans(
         .map(|record| record.vmid)
         .chain(state.templates.values().map(|record| record.vmid))
         .collect();
-    let cluster_tag = format!("cluster={cluster}");
+    let cluster_tag = pvekube_k3s::params::cluster_tag(cluster);
     listed
         .iter()
         .filter(|vm| vm.tags.iter().any(|tag| tag == "pvekube"))
         .filter(|vm| vm.tags.iter().any(|tag| tag == &cluster_tag))
         .filter(|vm| !recorded.contains(&vm.vmid))
         .filter(|vm| {
-            include_templates || !(vm.template || vm.tags.iter().any(|tag| tag == "role=template"))
+            include_templates
+                || !(vm.template
+                    || vm
+                        .tags
+                        .iter()
+                        .any(|tag| tag == pvekube_k3s::params::TEMPLATE_ROLE_TAG))
         })
         .cloned()
         .collect()
@@ -245,7 +250,9 @@ pub async fn purge_credentials(config: &ClusterConfig) -> Result<()> {
 /// Admin login for the purge: `PVE_PASSWORD`/`PVE_TOTP` when set, else a
 /// masked terminal prompt. Without either (and without a TTY) the handbook
 /// tells the operator what to run by hand.
-fn admin_credentials(cluster: &str) -> Result<(String, SecretString, Option<SecretString>)> {
+pub(crate) fn admin_credentials(
+    cluster: &str,
+) -> Result<(String, SecretString, Option<SecretString>)> {
     let user = std::env::var("PVE_USER")
         .ok()
         .filter(|value| !value.is_empty())
@@ -987,7 +994,10 @@ pub async fn images_list(
                     let tag = vm
                         .tag_list()
                         .into_iter()
-                        .find_map(|tag| tag.strip_prefix("image=").map(str::to_owned));
+                        .find_map(|tag| {
+                            tag.strip_prefix(pvekube_k3s::params::IMAGE_TAG_PREFIX)
+                                .map(str::to_owned)
+                        });
                     let stale = match (&tag, &current) {
                         (Some(tag), Some(current)) => tag != current,
                         _ => false,
@@ -1063,8 +1073,11 @@ pub async fn images_pull(
     config_path: &Path,
     state_dir: Option<&Path>,
     image_file: Option<std::path::PathBuf>,
+    password_auth: bool,
 ) -> Result<()> {
-    let mut run = crate::up::build_template_context(config_path, state_dir, image_file).await?;
+    let mut run =
+        crate::up::build_template_context(config_path, state_dir, image_file, password_auth)
+            .await?;
     let context = Arc::clone(&run.context);
     crate::up::run_phases(
         vec![Arc::new(pvekube_k3s::phases::EnsureTemplatePhase {
@@ -1086,8 +1099,11 @@ pub async fn images_rebuild(
     state_dir: Option<&Path>,
     image_file: Option<std::path::PathBuf>,
     yes: bool,
+    password_auth: bool,
 ) -> Result<()> {
-    let mut run = crate::up::build_template_context(config_path, state_dir, image_file).await?;
+    let mut run =
+        crate::up::build_template_context(config_path, state_dir, image_file, password_auth)
+            .await?;
     let recorded: Vec<(String, pvekube_core::TemplateRecord)> = run
         .state
         .templates
@@ -1508,32 +1524,32 @@ mod tests {
             vm(
                 101,
                 "k3s-server-1",
-                &["pvekube", "cluster=lab", "role=server"],
+                &["pvekube", "cluster-lab", "role-server"],
                 false,
             ),
             // Recorded template: not an orphan.
             vm(
                 9000,
                 "pvekube-template-debian",
-                &["pvekube", "role=template"],
+                &["pvekube", "role-template"],
                 true,
             ),
             // Unrecorded template: only with --include-template.
             vm(
                 9001,
                 "pvekube-template-extra",
-                &["pvekube", "cluster=lab", "role=template"],
+                &["pvekube", "cluster-lab", "role-template"],
                 true,
             ),
             // Another cluster's VM: ignored.
-            vm(200, "other", &["pvekube", "cluster=other"], false),
+            vm(200, "other", &["pvekube", "cluster-other"], false),
             // Untagged VM: ignored.
             vm(201, "plain", &[], false),
             // The real orphan.
             vm(
                 150,
                 "leftover",
-                &["pvekube", "cluster=lab", "role=agent"],
+                &["pvekube", "cluster-lab", "role-agent"],
                 false,
             ),
         ];

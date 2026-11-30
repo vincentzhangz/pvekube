@@ -162,6 +162,7 @@ impl PhaseRunner {
         }
 
         let mut backoff = self.retry.initial_backoff;
+        let mut last_error = String::new();
         for attempt in 1..=self.retry.max_attempts {
             events.publish(PhaseEvent::PhaseStarted {
                 phase: phase.id(),
@@ -185,6 +186,7 @@ impl PhaseRunner {
                     Ok(()) => return Ok(PhaseOutcome::Succeeded),
                     Err(PhaseError::Fatal(message)) => return Err(PhaseError::Fatal(message)),
                     Err(other) => {
+                        last_error = other.to_string();
                         events.publish(PhaseEvent::Log {
                             phase: phase.id(),
                             line: format!("verify failed: {other}"),
@@ -194,6 +196,7 @@ impl PhaseRunner {
                 Err(PhaseError::Fatal(message)) => return Err(PhaseError::Fatal(message)),
                 Err(PhaseError::Cancelled) => return Err(PhaseError::Cancelled),
                 Err(PhaseError::Retryable(message)) => {
+                    last_error = message.clone();
                     events.publish(PhaseEvent::Log {
                         phase: phase.id(),
                         line: format!("attempt {attempt} failed: {message}"),
@@ -211,7 +214,7 @@ impl PhaseRunner {
         }
 
         Err(PhaseError::Retryable(format!(
-            "did not converge within {} attempts",
+            "did not converge within {} attempts: {last_error}",
             self.retry.max_attempts
         )))
     }

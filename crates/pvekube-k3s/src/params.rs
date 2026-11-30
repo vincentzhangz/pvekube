@@ -23,7 +23,7 @@ pub fn image_filename(image: &CloudImage) -> String {
 }
 
 /// qemu parameters common to every golden-template build path: hardware,
-/// networking, and the ownership tags, whose `image=<checksum>` entry makes
+/// networking, and the ownership tags, whose `image-<checksum>` entry makes
 /// drift visible on later reads. The disk/cloud-init devices are added by the
 /// caller because they differ per import path (API `import-from` versus
 /// `qm importdisk`).
@@ -54,13 +54,52 @@ pub fn template_base_params(config: &ClusterConfig, checksum: &str) -> Params {
 /// `template_base_params` plus the disk/cloud-init devices and the template
 /// flag used by the API import path (`download-url`, or storage `upload` with
 /// `content=import`, which lands the disk as `import/<filename>`).
-pub fn template_create_params(config: &ClusterConfig, filename: &str, checksum: &str) -> Params {
+/// Where the cloud image file is staged before the VM disk is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImagePlacement {
+    /// Download or upload onto this storage. The VM disk still lives on
+    /// `proxmox.storage`.
+    Download(String),
+    /// No file storage can hold the image. Import the file with `qm importdisk`.
+    Qm,
+}
+
+/// Pick a storage that can hold `content=import`. Block storage such as
+/// `local-lvm` cannot. When the configured storage is not in the list, keep
+/// using it so callers that do not model storage stay unchanged.
+pub fn image_placement(
+    disk_storage: &str,
+    storages: &[pvekube_proxmox::NodeStorage],
+) -> ImagePlacement {
+    let Some(configured) = storages
+        .iter()
+        .find(|storage| storage.storage == disk_storage)
+    else {
+        return ImagePlacement::Download(disk_storage.to_owned());
+    };
+    if configured.accepts_import() {
+        return ImagePlacement::Download(disk_storage.to_owned());
+    }
+    storages
+        .iter()
+        .find(|storage| storage.storage == "local" && storage.accepts_import())
+        .or_else(|| storages.iter().find(|storage| storage.accepts_import()))
+        .map(|storage| ImagePlacement::Download(storage.storage.clone()))
+        .unwrap_or(ImagePlacement::Qm)
+}
+
+pub fn template_create_params(
+    config: &ClusterConfig,
+    filename: &str,
+    checksum: &str,
+    image_storage: &str,
+) -> Params {
     let storage = &config.proxmox.storage;
     let mut list = template_base_params(config, checksum);
     list.extend(params(vec![
         (
             "scsi0",
-            format!("{storage}:0,import-from={storage}:import/{filename}"),
+            format!("{storage}:0,import-from={image_storage}:import/{filename}"),
         ),
         ("ide2", format!("{storage}:cloudinit")),
         ("template", "1".to_owned()),
@@ -68,16 +107,47 @@ pub fn template_create_params(config: &ClusterConfig, filename: &str, checksum: 
     list
 }
 
+/// Tag Proxmox stores on a golden template (`role-template`).
+pub const TEMPLATE_ROLE_TAG: &str = "role-template";
+
+/// Prefix of the tag that records the image digest (`image-<12 hex>`).
+pub const IMAGE_TAG_PREFIX: &str = "image-";
+
 /// Ownership tags for the golden template, including the image digest the
-/// template was built from.
+/// template was built from. Proxmox tags reject `=`, so the pairs use `-`.
 pub fn template_tags(config: &ClusterConfig, checksum: &str) -> String {
     format!(
-        "pvekube,role=template,os={}-{},arch={},image={}",
-        config.os.distro.as_str(),
-        config.os.version,
-        config.os.arch.as_str(),
+        "pvekube,{TEMPLATE_ROLE_TAG},os-{}-{},arch-{},{IMAGE_TAG_PREFIX}{}",
+        proxmox_tag(config.os.distro.as_str()),
+        proxmox_tag(&config.os.version),
+        proxmox_tag(config.os.arch.as_str()),
         checksum12(checksum)
     )
+}
+
+/// `cluster-<name>`, with the name reduced to characters Proxmox accepts.
+pub fn cluster_tag(name: &str) -> String {
+    format!("cluster-{}", proxmox_tag(name))
+}
+
+/// One Proxmox tag: `[A-Za-z0-9_]` then `[A-Za-z0-9_+\-\.]*`.
+pub fn proxmox_tag(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.') {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        return "x".to_owned();
+    }
+    let first = out.chars().next().expect("non-empty");
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        out.insert(0, '_');
+    }
+    out
 }
 
 /// First 12 characters of a digest: enough to spot drift, short enough for a
@@ -149,9 +219,9 @@ pub fn cloud_init_params(
 /// Ownership tags for a node VM.
 pub fn node_tags(config: &ClusterConfig, node: &ResolvedNode) -> String {
     format!(
-        "pvekube,cluster={},role={}",
-        config.cluster.name,
-        node.role.as_str()
+        "pvekube,{},role-{}",
+        cluster_tag(&config.cluster.name),
+        proxmox_tag(node.role.as_str())
     )
 }
 
@@ -627,7 +697,8 @@ mod tests {
         let image = pvekube_core::catalog::cloud_image(&Distro::Debian, "12", &Arch::Amd64)
             .expect("catalog image");
         let filename = image_filename(image);
-        let params = template_create_params(&config, &filename, image.checksum);
+        let params =
+            template_create_params(&config, &filename, image.checksum, &config.proxmox.storage);
         let get = |key: &str| {
             params
                 .iter()
@@ -644,12 +715,59 @@ mod tests {
             get("scsi0").contains("import-from=local-lvm:import/debian-12-generic-amd64.qcow2")
         );
         let tags = get("tags");
-        assert!(tags.contains("pvekube") && tags.contains("role=template"));
+        assert!(tags.contains("pvekube") && tags.contains(TEMPLATE_ROLE_TAG));
         // The image digest is a tag so drift is visible without a rebuild.
         assert!(
-            tags.contains(&format!("image={}", &image.checksum[..12])),
+            tags.contains(&format!("{IMAGE_TAG_PREFIX}{}", &image.checksum[..12])),
             "{tags}"
         );
+        for tag in tags.split(',') {
+            assert!(
+                proxmox_tag(tag) == tag,
+                "tag {tag} is not a legal Proxmox tag"
+            );
+        }
+    }
+
+    fn storage(name: &str, kind: &str, content: &str) -> pvekube_proxmox::NodeStorage {
+        pvekube_proxmox::NodeStorage {
+            storage: name.to_owned(),
+            kind: kind.to_owned(),
+            content: content.to_owned(),
+            active: Some(1),
+            enabled: Some(1),
+        }
+    }
+
+    #[test]
+    fn lvmthin_images_download_onto_local_and_import_into_the_disk_storage() {
+        let storages = vec![
+            storage("local", "dir", "iso,vztmpl,backup,import"),
+            storage("local-lvm", "lvmthin", "images,rootdir"),
+        ];
+        assert_eq!(
+            image_placement("local-lvm", &storages),
+            ImagePlacement::Download("local".to_owned())
+        );
+        let params = template_create_params(&config(), "debian-12.qcow2", "abc", "local");
+        let scsi0 = params
+            .iter()
+            .find(|(key, _)| key == "scsi0")
+            .map(|(_, value)| value.clone())
+            .expect("scsi0");
+        assert_eq!(scsi0, "local-lvm:0,import-from=local:import/debian-12.qcow2");
+        let ide2 = params
+            .iter()
+            .find(|(key, _)| key == "ide2")
+            .map(|(_, value)| value.clone())
+            .expect("ide2");
+        assert_eq!(ide2, "local-lvm:cloudinit");
+    }
+
+    #[test]
+    fn block_storage_without_an_import_directory_uses_qm() {
+        let storages = vec![storage("local-lvm", "lvmthin", "images,rootdir")];
+        assert_eq!(image_placement("local-lvm", &storages), ImagePlacement::Qm);
     }
 
     #[test]
@@ -687,7 +805,7 @@ mod tests {
         // The clone is local; the phase migrates the result when the target
         // node differs (local storage cannot be cloned across nodes).
         assert!(params.iter().all(|(key, _)| key != "target"));
-        assert_eq!(get("tags"), "pvekube,cluster=prod,role=server");
+        assert_eq!(get("tags"), "pvekube,cluster-prod,role-server");
         assert_eq!(get("memory"), "2048");
     }
 

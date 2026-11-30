@@ -81,7 +81,7 @@ pub async fn probe_tls(endpoint: &str) -> Result<String, ProxmoxError> {
     let http = reqwest::Client::builder()
         .user_agent(concat!("pvekube/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
-        .use_preconfigured_tls(Some(tls))
+        .use_preconfigured_tls(tls)
         .build()?;
     let url = format!("{}/api2/json/version", endpoint.trim_end_matches('/'));
     let response = http.get(&url).send().await?;

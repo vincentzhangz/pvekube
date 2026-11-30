@@ -102,6 +102,10 @@ enum ImagesCommand {
         /// Build from this image file instead of the configured source
         #[arg(long)]
         image_file: Option<PathBuf>,
+        /// Sign in with the root password instead of the API token.
+        /// The password is read from PVE_PASSWORD, or prompted on a terminal.
+        #[arg(long)]
+        password: bool,
     },
     /// Destroy and rebuild every recorded golden template
     Rebuild {
@@ -114,6 +118,10 @@ enum ImagesCommand {
         /// Proceed without a confirmation listing
         #[arg(long)]
         yes: bool,
+        /// Sign in with the root password instead of the API token.
+        /// The password is read from PVE_PASSWORD, or prompted on a terminal.
+        #[arg(long)]
+        password: bool,
     },
 }
 
@@ -159,16 +167,18 @@ enum AddonsCommand {
 /// Arguments for `pvekube init` (headless config generation).
 #[derive(Debug, clap::Args)]
 struct InitArgs {
-    /// Run the interactive wizard instead of flags (default on a TTY when
-    /// required flags are missing)
+    /// Open the wizard. This is the default on a terminal. Pass --name and
+    /// --endpoint to skip it and write cluster.yaml from flags. With --wizard,
+    /// those flags prefill the wizard instead.
     #[arg(long)]
     wizard: bool,
     /// Cluster name (DNS label; required outside the wizard)
     #[arg(long)]
     name: Option<String>,
     /// Proxmox API endpoint, e.g. https://pve.example.lan:8006
+    /// (required outside the wizard)
     #[arg(long)]
-    endpoint: String,
+    endpoint: Option<String>,
     /// API token id, e.g. pvekube@pve!installer
     #[arg(long, default_value = "pvekube@pve!installer")]
     token_id: String,
@@ -233,7 +243,13 @@ struct InitArgs {
     /// k3s agent count
     #[arg(long, default_value_t = 2)]
     agents: u32,
-    /// Path to the cluster SSH private key
+    /// Comma-separated server addresses, one per server. Defaults to .10 upward inside --cidr.
+    #[arg(long)]
+    server_ips: Option<String>,
+    /// Agent addresses as START-END, or a comma-separated list. Defaults to .21 upward inside --cidr.
+    #[arg(long)]
+    agent_ips: Option<String>,
+    /// Path to the cluster SSH private key, for example ~/.ssh/personal
     #[arg(long, default_value = "~/.ssh/id_ed25519")]
     ssh_key: PathBuf,
     /// Where to write cluster.yaml (default: the cluster state dir)
@@ -456,6 +472,37 @@ fn main() -> ExitCode {
 }
 
 /// Commands whose stdout must stay machine-readable.
+fn wizard_defaults(args: &InitArgs) -> pvekube_tui::wizard::WizardDefaults {
+    pvekube_tui::wizard::WizardDefaults {
+        cluster_name: args.name.clone(),
+        servers: Some(args.servers),
+        agents: Some(args.agents),
+        password_auth: args.bootstrap,
+        endpoint: args.endpoint.clone(),
+        username: Some(args.proxmox_user.clone()),
+        token_id: Some(args.token_id.clone()),
+        token_secret_env: Some(args.token_secret_env.clone()),
+        tls_fingerprint: args.tls_fingerprint.clone(),
+        storage: Some(args.storage.clone()),
+        bridge: Some(args.bridge.clone()),
+        pve_nodes: (!args.pve_nodes.is_empty()).then(|| args.pve_nodes.join(",")),
+        cidr: Some(args.cidr.clone()),
+        gateway: Some(args.gateway.to_string()),
+        dns: (!args.dns.is_empty()).then(|| {
+            args.dns
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }),
+        api_vip: args.api_vip.map(|ip| ip.to_string()),
+        server_ips: args.server_ips.clone(),
+        agent_ips: args.agent_ips.clone(),
+        guest_image_prefix: Some(format!("{} {}", args.os, args.os_version)),
+        ssh_key: Some(args.ssh_key.display().to_string()),
+    }
+}
+
 fn command_emits_json(command: &Command) -> bool {
     match command {
         Command::Version { json }
@@ -502,17 +549,23 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
             plan(&path, cli.state_dir.as_deref(), json)
         }
         Command::Init(args) => {
-            let interactive = args.wizard
-                || (args.name.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()));
-            if interactive {
-                let _ = init::run_interactive(cli.state_dir.as_deref())?;
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+                || std::io::IsTerminal::is_terminal(&std::io::stdout());
+            let headless = !args.wizard && args.name.is_some() && args.endpoint.is_some();
+            if !headless {
+                if !tty {
+                    anyhow::bail!(
+                        "pvekube init opens the wizard in a terminal. Pass --name and --endpoint to write cluster.yaml from flags"
+                    );
+                }
+                let _ = init::run_interactive(cli.state_dir.as_deref(), &wizard_defaults(&args))?;
                 return Ok(ExitCode::SUCCESS);
             }
-            let options = init::InitOptions {
-                cluster_name: args
-                    .name
-                    .context("--name is required (or run the wizard on a TTY / pass --wizard)")?,
-                endpoint: args.endpoint,
+            let mut options = init::InitOptions {
+                cluster_name: args.name.context("--name is required for a headless run")?,
+                endpoint: args
+                    .endpoint
+                    .context("--endpoint is required for a headless run")?,
                 token_id: args.token_id,
                 token_secret_env: args.token_secret_env,
                 tls_fingerprint: args.tls_fingerprint,
@@ -543,9 +596,12 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                 api_vip: args.api_vip,
                 server_count: args.servers,
                 agent_count: args.agents,
+                server_ips: args.server_ips,
+                agent_ips: args.agent_ips,
                 ssh_private_key: args.ssh_key,
                 output: args.output,
             };
+            init::confirm_endpoint(&mut options)?;
             init::run_init(&options, cli.state_dir.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
@@ -637,16 +693,24 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                         cli.state_dir.as_deref(),
                     ))?;
                 }
-                Some(ImagesCommand::Pull { image_file, .. }) => {
+                Some(ImagesCommand::Pull {
+                    image_file,
+                    password,
+                    ..
+                }) => {
                     let path = config.as_deref().context("--config is required")?;
                     runtime_block_on(day2::images_pull(
                         path,
                         cli.state_dir.as_deref(),
                         image_file,
+                        password,
                     ))?;
                 }
                 Some(ImagesCommand::Rebuild {
-                    image_file, yes, ..
+                    image_file,
+                    yes,
+                    password,
+                    ..
                 }) => {
                     let path = config.as_deref().context("--config is required")?;
                     runtime_block_on(day2::images_rebuild(
@@ -654,6 +718,7 @@ fn run(cli: Cli, global: &pvekube_core::GlobalConfig) -> Result<ExitCode> {
                         cli.state_dir.as_deref(),
                         image_file,
                         yes,
+                        password,
                     ))?;
                 }
             }

@@ -24,14 +24,16 @@ cargo install --path crates/pvekube-cli
 
 ## Quick start
 
-`init` writes a validated `cluster.yaml`. On a terminal it can walk through the choices. Headless mode takes flags:
+`pvekube init` opens the wizard. Pass `--name` and `--endpoint` to skip it and write `cluster.yaml` from flags, including `--server-ips` and `--agent-ips`. Addresses outside the default `192.168.10.0/24` select that `/24`, with `.1` as the gateway. Pass `--cidr` and `--gateway` to choose a different LAN. That path still connects to Proxmox first and asks you to confirm the TLS certificate before it writes the file. Pass `--tls-fingerprint` when you already know the certificate. Add `--wizard` when you want those flags to fill the wizard instead of skipping it:
 
 ```sh
-pvekube init --name lab --endpoint https://pve.example.lan:8006 --pve-nodes pve1,pve2,pve3
-pvekube validate -c ~/.pvekube/clusters/lab/cluster.yaml
+pvekube init
+pvekube init --name lab --endpoint https://pve.example.lan:8006 --pve-nodes pve1,pve2,pve3 --server-ips 10.0.0.10,10.0.0.11,10.0.0.12 --agent-ips 10.0.0.21-10.0.0.22 --ssh-key ~/.ssh/id_ed25519
 pvekube plan -c ~/.pvekube/clusters/lab/cluster.yaml
 pvekube up -c ~/.pvekube/clusters/lab/cluster.yaml
 ```
+
+After you edit the file, `pvekube validate -c ~/.pvekube/clusters/lab/cluster.yaml` checks it again.
 
 `up` shows a TUI on a terminal and plain logs otherwise. It is resumable: a failed run continues from the last finished phase. `up --dry-run` prints the plan without contacting Proxmox.
 
@@ -50,7 +52,7 @@ Global flags: `--config` / `-c` for `cluster.yaml`, `--state-dir` (default `~/.p
 | `status` | Show VM ownership and cluster state |
 | `kubeconfig --print` | Print the admin kubeconfig (`--refetch`, `--merge`) |
 | `addons list\|apply\|status` | MetalLB and Istio on the live cluster |
-| `images list\|pull\|rebuild` | OS catalog and golden templates |
+| `images list\|pull\|rebuild` | OS catalog and golden templates (`pull --password` signs in with the root password) |
 | `scale --add N` | Add agents, or change the server set |
 | `upgrade` | Roll k3s to the configured version |
 | `down` | Destroy VMs owned by this cluster |

@@ -13,7 +13,8 @@ pub use tls::{
     CaptureVerifier, FingerprintSlot, capture_client_config, normalize_fingerprint, sha256_hex,
 };
 pub use types::{
-    ClusterVm, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, TicketResponse,
+    ClusterVm, NodeStorage, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus,
+    TicketResponse,
     VmConfig, VmStatus, upid_node,
 };
 

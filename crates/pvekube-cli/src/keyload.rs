@@ -219,6 +219,12 @@ fn passphrase_from_env(value: Option<String>) -> Option<SecretString> {
 }
 
 fn file_failure(path: &Path, error: SshError) -> anyhow::Error {
+    if !path.exists() {
+        return anyhow::anyhow!(
+            "SSH key {} does not exist\n  pass --ssh-key with the private key to use",
+            path.display()
+        );
+    }
     anyhow::anyhow!(
         "failed to load SSH key {}: {error}\n  set PVEKUBE_SSH_PASSPHRASE, or add the key to \
          ssh-agent and keep ssh.useAgent enabled",

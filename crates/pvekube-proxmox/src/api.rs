@@ -10,7 +10,8 @@ use async_trait::async_trait;
 
 use crate::client::{ProxmoxClient, ProxmoxError};
 use crate::types::{
-    ClusterVm, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus, VmConfig, VmStatus,
+    ClusterVm, NodeStorage, NodeSummary, PveVersion, StorageEntry, TaskLogLine, TaskStatus,
+    VmConfig, VmStatus,
 };
 
 /// One qemu configuration parameter (`agent=1`, `cores=2`, ...). The API
@@ -42,6 +43,12 @@ pub trait ProxmoxApi: Send + Sync {
 
     /// Next free VM id on the cluster.
     async fn next_vmid(&self) -> Result<u32, ProxmoxError>;
+
+    /// Storages enabled on a node. The default is empty so test doubles that
+    /// do not model storage keep the caller's configured storage.
+    async fn node_storages(&self, _node: &str) -> Result<Vec<NodeStorage>, ProxmoxError> {
+        Ok(Vec::new())
+    }
 
     /// List storage content volumes on a node's storage.
     async fn storage_content(
@@ -247,6 +254,10 @@ impl ProxmoxApi for ProxmoxClient {
 
     async fn next_vmid(&self) -> Result<u32, ProxmoxError> {
         self.get("/cluster/nextid").await
+    }
+
+    async fn node_storages(&self, node: &str) -> Result<Vec<NodeStorage>, ProxmoxError> {
+        self.get(&format!("/nodes/{node}/storage")).await
     }
 
     async fn storage_content(
@@ -499,15 +510,23 @@ impl ProxmoxApi for ProxmoxClient {
                 path: path.display().to_string(),
                 source,
             })?;
-        // PVE reads the upload from the part named `filename`, so the streamed
-        // file part carries that name (plus the field of the same name, which
-        // the API documents as the parameter list entry).
+        let length = file
+            .metadata()
+            .await
+            .map_err(|source| ProxmoxError::Io {
+                path: path.display().to_string(),
+                source,
+            })?
+            .len();
+        // The name lives only in the file part's Content-Disposition. A second
+        // text field also called `filename` is the same parameter, and pveproxy
+        // rejects that collision with HTTP 400 and an empty body. The length
+        // has to be known: pveproxy answers HTTP 501 for chunked encoding.
         let form = reqwest::multipart::Form::new()
             .text("content", content.to_owned())
-            .text("filename", filename.to_owned())
             .part(
                 "filename",
-                reqwest::multipart::Part::stream(reqwest::Body::from(file))
+                reqwest::multipart::Part::stream_with_length(reqwest::Body::from(file), length)
                     .file_name(filename.to_owned()),
             );
         self.post_multipart(&format!("/nodes/{node}/storage/{storage}/upload"), form)
@@ -1024,7 +1043,7 @@ mod wiremock_tests {
                         "name": "k3s-template",
                         "node": "pve1",
                         "template": 1,
-                        "tags": "pvekube;role=template;cluster=lab"
+                        "tags": "pvekube;role-template;cluster-lab"
                     },
                     {"vmid": 101, "name": "k3s-server-1", "node": "pve2"}
                 ]
@@ -1040,7 +1059,7 @@ mod wiremock_tests {
         assert!(listed[0].template);
         assert_eq!(
             listed[0].tags,
-            vec!["pvekube", "role=template", "cluster=lab"]
+            vec!["pvekube", "role-template", "cluster-lab"]
         );
         assert_eq!(listed[1].node, "pve2");
         assert!(!listed[1].template);
@@ -1068,6 +1087,17 @@ mod wiremock_tests {
         assert!(upid.starts_with("UPID:pve1:"));
     }
 
+    /// The filename belongs on the file part. A text part of the same name
+    /// makes pveproxy answer HTTP 400 with an empty body.
+    struct FilenameIsNotATextField;
+
+    impl wiremock::Match for FilenameIsNotATextField {
+        fn matches(&self, request: &wiremock::Request) -> bool {
+            let body = String::from_utf8_lossy(&request.body);
+            !body.contains("name=\"filename\"\r\n\r\n")
+        }
+    }
+
     #[tokio::test]
     async fn upload_image_streams_the_file_as_multipart_import() {
         let server = MockServer::start().await;
@@ -1077,6 +1107,7 @@ mod wiremock_tests {
 
         Mock::given(method("POST"))
             .and(path("/api2/json/nodes/pve1/storage/local-lvm/upload"))
+            .and(wiremock::matchers::header_exists("content-length"))
             .and(wiremock::matchers::body_string_contains(
                 "name=\"content\"\r\n\r\nimport",
             ))
@@ -1086,6 +1117,7 @@ mod wiremock_tests {
             .and(wiremock::matchers::body_string_contains(
                 "pvekube-upload-payload-bytes",
             ))
+            .and(FilenameIsNotATextField)
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": "UPID:pve1:00001234:1:1:imgcopy:9001:root@pam:"
             })))

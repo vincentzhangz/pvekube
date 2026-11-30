@@ -7,12 +7,16 @@ pub mod wizard;
 use std::time::Duration;
 
 use pvekube_core::events::{EventBus, PhaseEvent, PhaseId, PhaseOutcome};
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::{Alignment, Constraint, Layout, Margin};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph};
-use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::DefaultTerminal;
 
 /// Phase names in pipeline order, used to render the left pane even before
 /// events arrive.
@@ -33,7 +37,13 @@ pub struct RunState {
     pub phases: Vec<(PhaseId, PhaseVisual)>,
     pub logs: Vec<String>,
     pub finished: Option<bool>,
+    /// Elapsed time captured when the run ends, so the summary stays put.
+    pub finished_after: Option<Duration>,
     pub started_at: Option<std::time::Instant>,
+    /// First visible log row when the view is not following the end.
+    pub log_offset: usize,
+    /// Stay on the newest line until the user scrolls upward.
+    pub log_follow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +76,30 @@ impl RunState {
                 .collect(),
             logs: Vec::new(),
             finished: None,
+            finished_after: None,
             started_at: Some(std::time::Instant::now()),
+            log_offset: 0,
+            log_follow: true,
         }
+    }
+
+    /// Move the log view by `delta` rows. Scrolling up stops following;
+    /// landing on the last page follows the newest line again.
+    pub fn scroll_logs(&mut self, delta: isize, visible: usize) {
+        let visible = visible.max(1);
+        let max_offset = self.logs.len().saturating_sub(visible);
+        let current = if self.log_follow {
+            max_offset
+        } else {
+            self.log_offset.min(max_offset)
+        };
+        let next = if delta < 0 {
+            current.saturating_sub(delta.unsigned_abs())
+        } else {
+            current.saturating_add(delta as usize).min(max_offset)
+        };
+        self.log_offset = next;
+        self.log_follow = next >= max_offset;
     }
 
     /// Apply one event; returns true when the run is over.
@@ -90,13 +122,32 @@ impl RunState {
                 }
             }
             PhaseEvent::Log { phase, line } => {
-                self.logs.push(format!("[{phase}] {line}"));
-                if self.logs.len() > 500 {
-                    self.logs.remove(0);
+                let rendered = format!("[{phase}] {line}");
+                // Download size is reported often. Keep one updating row so
+                // the earlier lines stay on screen.
+                let progress = line.starts_with("downloaded ");
+                if progress
+                    && let Some(last) = self.logs.last_mut()
+                    && last.starts_with(&format!("[{phase}] downloaded "))
+                {
+                    *last = rendered;
+                } else {
+                    self.logs.push(rendered);
+                    if self.logs.len() > 500 {
+                        let drop_count = self.logs.len() - 500;
+                        self.logs.drain(0..drop_count);
+                        self.log_offset = self.log_offset.saturating_sub(drop_count);
+                    }
                 }
             }
             PhaseEvent::RunFinished { success } => {
                 self.finished = Some(*success);
+                self.finished_after = self.started_at.map(|at| at.elapsed());
+                self.logs.push(if *success {
+                    "Completed.".to_owned()
+                } else {
+                    "Failed.".to_owned()
+                });
                 return true;
             }
         }
@@ -117,18 +168,24 @@ impl RunState {
     }
 }
 
-/// Render one frame.
-pub fn draw(terminal: &mut DefaultTerminal, state: &RunState) {
-    let [pipeline, logs, footer] = Layout::vertical([
-        Constraint::Length(state.phases.len() as u16 + 2),
-        Constraint::Min(6),
-        Constraint::Length(2),
-    ])
-    .areas(terminal.get_frame().area());
+/// Phases to draw. After a successful run, phases this command never started
+/// stay out of the list so they do not look like work still waiting.
+fn visible_phases(state: &RunState) -> Vec<&(PhaseId, PhaseVisual)> {
+    state
+        .phases
+        .iter()
+        .filter(|(_, visual)| {
+            state.finished != Some(true) || !matches!(visual, PhaseVisual::Pending)
+        })
+        .collect()
+}
 
-    // Pipeline pane
+/// Render one frame. Every widget goes into the same draw: a second
+/// `terminal.draw` clears the buffer, which left only the gauge on screen.
+pub fn draw(terminal: &mut DefaultTerminal, state: &RunState) {
+    let shown = visible_phases(state);
     let mut lines = Vec::new();
-    for (phase, visual) in &state.phases {
+    for (phase, visual) in &shown {
         let style = match visual {
             PhaseVisual::Pending => Style::default().dim(),
             PhaseVisual::Running { .. } => Style::default().cyan().add_modifier(Modifier::BOLD),
@@ -145,38 +202,12 @@ pub fn draw(terminal: &mut DefaultTerminal, state: &RunState) {
                 format!(" — {}", message.lines().next().unwrap_or("failed")),
                 Style::default().red(),
             ));
+        } else if state.finished == Some(true) && matches!(visual, PhaseVisual::Done) {
+            spans.push(Span::styled(" done", Style::default().green()));
         }
         lines.push(Line::from(spans));
     }
-    terminal
-        .draw(|frame| {
-            frame.render_widget(
-                Paragraph::new(lines).block(Block::new().borders(Borders::ALL).title("pipeline")),
-                pipeline,
-            );
-        })
-        .expect("draw pipeline");
 
-    // Logs pane (tail)
-    let height = logs.height.saturating_sub(2) as usize;
-    let tail: Vec<Line> = state
-        .logs
-        .iter()
-        .rev()
-        .take(height)
-        .rev()
-        .map(|line| Line::from(line.clone()))
-        .collect();
-    terminal
-        .draw(|frame| {
-            frame.render_widget(
-                Paragraph::new(tail).block(Block::new().borders(Borders::ALL).title("logs")),
-                logs,
-            );
-        })
-        .expect("draw logs");
-
-    // Footer: progress gauge + hints
     let done = state.done_count() as f64;
     let total = state.phases.len().max(1) as f64;
     let ratio = if state.finished == Some(true) {
@@ -184,43 +215,197 @@ pub fn draw(terminal: &mut DefaultTerminal, state: &RunState) {
     } else {
         done / total
     };
-    let elapsed = state
-        .started_at
-        .map(|at| {
-            let secs = at.elapsed().as_secs();
+    let elapsed_at = state
+        .finished_after
+        .or_else(|| state.started_at.map(|at| at.elapsed()));
+    let elapsed = elapsed_at
+        .map(|elapsed| {
+            let secs = elapsed.as_secs();
             format!("{}:{:02}", secs / 60, secs % 60)
         })
         .unwrap_or_default();
-    let label = match state.finished {
-        Some(true) => format!("done in {elapsed}"),
-        Some(false) => format!("failed after {elapsed} — re-run `pvekube up` to resume"),
-        None => format!("{elapsed} · q: quit"),
+    let (headline, detail, label) = match state.finished {
+        Some(true) => (
+            "Completed",
+            format!("finished in {elapsed}"),
+            format!("Completed · q to close"),
+        ),
+        Some(false) => (
+            "Failed",
+            format!("stopped after {elapsed}"),
+            format!("Failed · q to close"),
+        ),
+        None => (
+            "",
+            String::new(),
+            format!("{elapsed} · ↑↓ scroll · q: quit"),
+        ),
     };
+    let pipeline_title = "pipeline";
+    let gauge_style = match state.finished {
+        Some(false) => Style::default().red(),
+        _ => Style::default().green(),
+    };
+    let logs: Vec<Line> = state.logs.iter().map(|line| Line::from(line.clone())).collect();
+    let log_count = logs.len();
+    let follow = state.log_follow;
+    let requested = state.log_offset;
+
+    let banner_rows = if state.finished.is_some() { 3 } else { 0 };
     terminal
         .draw(|frame| {
+            let mut constraints = vec![Constraint::Length(shown.len() as u16 + 2)];
+            if banner_rows > 0 {
+                constraints.push(Constraint::Length(banner_rows));
+            }
+            constraints.push(Constraint::Min(6));
+            constraints.push(Constraint::Length(1));
+            let areas = Layout::vertical(constraints).split(frame.area());
+            let pipeline = areas[0];
+            let (log_area, footer) = if banner_rows > 0 {
+                let banner = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        headline,
+                        Style::default()
+                            .add_modifier(Modifier::BOLD)
+                            .fg(if state.finished == Some(false) {
+                                ratatui::style::Color::Red
+                            } else {
+                                ratatui::style::Color::Green
+                            }),
+                    )),
+                    Line::from(format!("{detail} · press q to close")),
+                ])
+                .alignment(Alignment::Center)
+                .block(Block::new().borders(Borders::ALL));
+                frame.render_widget(banner, areas[1]);
+                (areas[2], areas[3])
+            } else {
+                (areas[1], areas[2])
+            };
+            frame.render_widget(
+                Paragraph::new(lines).block(Block::new().borders(Borders::ALL).title(pipeline_title)),
+                pipeline,
+            );
+            // The paragraph draws inside the border. Scroll that inner area
+            // so the newest line stays visible instead of being clipped.
+            let visible = log_area
+                .inner(Margin {
+                    vertical: 1,
+                    horizontal: 1,
+                })
+                .height as usize;
+            let visible = visible.max(1);
+            let max_offset = log_count.saturating_sub(visible);
+            let offset = if follow {
+                max_offset
+            } else {
+                requested.min(max_offset)
+            };
+            let title = if follow {
+                "logs"
+            } else {
+                "logs · end to follow"
+            };
+            frame.render_widget(
+                Paragraph::new(logs.clone())
+                    .block(Block::new().borders(Borders::ALL).title(title))
+                    .scroll((offset as u16, 0)),
+                log_area,
+            );
+            let mut scrollbar = ScrollbarState::new(log_count)
+                .position(offset)
+                .viewport_content_length(visible);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(Some("↑"))
+                    .end_symbol(Some("↓")),
+                log_area,
+                &mut scrollbar,
+            );
             let [gauge_area, _] =
                 Layout::horizontal([Constraint::Percentage(70), Constraint::Fill(1)]).areas(footer);
             frame.render_widget(
                 Gauge::default()
                     .ratio(ratio.clamp(0.0, 1.0))
                     .label(label)
-                    .gauge_style(Style::default().green()),
+                    .gauge_style(gauge_style),
                 gauge_area,
             );
         })
-        .expect("draw footer");
+        .expect("draw run view");
 }
 
-/// Poll one UI event without blocking long; q/Ctrl-C quits.
-pub fn poll_quit() -> bool {
-    if event::poll(Duration::from_millis(50)).expect("poll")
-        && let Ok(Event::Key(key)) = event::read()
-        && key.kind == KeyEventKind::Press
-        && (key.code == KeyCode::Char('q') || key.code == KeyCode::Char('Q'))
-    {
-        return true;
+enum Input {
+    Quit,
+    Changed,
+    Idle,
+}
+
+/// Drain queued input. Wheel and arrow keys move the log view.
+fn drain_input(state: &mut RunState, visible: usize) -> Input {
+    let mut changed = false;
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let Ok(event) = event::read() else {
+            break;
+        };
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => return Input::Quit,
+                KeyCode::Enter if state.finished.is_some() => return Input::Quit,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Input::Quit;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.scroll_logs(-1, visible);
+                    changed = true;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.scroll_logs(1, visible);
+                    changed = true;
+                }
+                KeyCode::PageUp => {
+                    state.scroll_logs(-(visible.max(1) as isize), visible);
+                    changed = true;
+                }
+                KeyCode::PageDown => {
+                    state.scroll_logs(visible.max(1) as isize, visible);
+                    changed = true;
+                }
+                KeyCode::Home => {
+                    state.log_follow = false;
+                    state.log_offset = 0;
+                    changed = true;
+                }
+                KeyCode::End => {
+                    state.log_follow = true;
+                    changed = true;
+                }
+                _ => {}
+            },
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    state.scroll_logs(-3, visible);
+                    changed = true;
+                }
+                MouseEventKind::ScrollDown => {
+                    state.scroll_logs(3, visible);
+                    changed = true;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
     }
-    false
+    if changed { Input::Changed } else { Input::Idle }
+}
+
+fn log_viewport_rows(terminal: &DefaultTerminal, state: &RunState) -> usize {
+    let height = terminal.size().map(|size| size.height).unwrap_or(24);
+    let pipeline = visible_phases(state).len() as u16 + 2;
+    let banner = if state.finished.is_some() { 3 } else { 0 };
+    let log_area = height.saturating_sub(pipeline + banner + 1);
+    log_area.saturating_sub(2).max(1) as usize
 }
 
 /// Subscribe to the bus and drive the run view until the run finishes
@@ -248,26 +433,66 @@ pub async fn run_view(bus: &EventBus, interactive: bool) -> bool {
         }
     }
 
-    let mut terminal = ratatui::init_with_options(TerminalOptions {
-        viewport: Viewport::Fullscreen,
-    });
+    // `init` switches to the alternate screen. `init_with_options` does not,
+    // which left the phase list painted over the shell scrollback.
+    let mut terminal = ratatui::init();
+    let _mouse = MouseCapture::enable();
     let result = loop {
-        match rx.recv().await {
-            Ok(event) => {
-                if state.apply(&event) {
-                    draw(&mut terminal, &state);
-                    break state.finished.unwrap_or(false);
-                }
-                draw(&mut terminal, &state);
-                if poll_quit() {
-                    break false;
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(event) => {
+                        let done = state.apply(&event);
+                        draw(&mut terminal, &state);
+                        if done {
+                            break hold_until_close(&mut terminal, &mut state).await;
+                        }
+                    }
+                    Err(_) => break false,
                 }
             }
-            Err(_) => break false,
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {
+                let visible = log_viewport_rows(&terminal, &state);
+                match drain_input(&mut state, visible) {
+                    Input::Quit => break false,
+                    Input::Changed => draw(&mut terminal, &state),
+                    Input::Idle => {}
+                }
+            }
         }
     };
+    drop(_mouse);
     ratatui::restore();
     result
+}
+
+/// Leave the finished run on screen until the user closes it.
+async fn hold_until_close(terminal: &mut DefaultTerminal, state: &mut RunState) -> bool {
+    loop {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let visible = log_viewport_rows(terminal, state);
+        match drain_input(state, visible) {
+            Input::Quit => return state.finished.unwrap_or(false),
+            Input::Changed => draw(terminal, state),
+            Input::Idle => {}
+        }
+    }
+}
+
+/// Turns mouse-wheel scrolling on for the log pane and off again on drop.
+struct MouseCapture;
+
+impl MouseCapture {
+    fn enable() -> Self {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        Self
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    }
 }
 
 /// Status dashboard: fixed views for what `status --json` knows.
@@ -333,6 +558,22 @@ mod tests {
         let mut state = RunState::new();
         assert!(state.apply(&PhaseEvent::RunFinished { success: true }));
         assert_eq!(state.finished, Some(true));
+        assert!(state.finished_after.is_some());
+        assert_eq!(state.logs.last().map(String::as_str), Some("Completed."));
+    }
+
+    #[test]
+    fn a_finished_run_hides_phases_that_never_started() {
+        let mut state = RunState::new();
+        state.apply(&PhaseEvent::PhaseFinished {
+            phase: "ensure-template",
+            outcome: PhaseOutcome::Succeeded,
+        });
+        state.apply(&PhaseEvent::RunFinished { success: true });
+        let shown = visible_phases(&state);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].0, "ensure-template");
+        assert!(matches!(shown[0].1, PhaseVisual::Done));
     }
 
     #[test]
@@ -345,6 +586,46 @@ mod tests {
             });
         }
         assert!(state.logs.len() <= 500);
+    }
+
+    #[test]
+    fn download_progress_replaces_the_previous_line() {
+        let mut state = RunState::new();
+        state.apply(&PhaseEvent::Log {
+            phase: "ensure-template",
+            line: "downloading image".to_owned(),
+        });
+        state.apply(&PhaseEvent::Log {
+            phase: "ensure-template",
+            line: "downloaded 1 MiB".to_owned(),
+        });
+        state.apply(&PhaseEvent::Log {
+            phase: "ensure-template",
+            line: "downloaded 20 MiB".to_owned(),
+        });
+        assert_eq!(
+            state.logs,
+            vec![
+                "[ensure-template] downloading image".to_owned(),
+                "[ensure-template] downloaded 20 MiB".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn scrolling_up_stops_following_until_the_bottom() {
+        let mut state = RunState::new();
+        for index in 0..20 {
+            state.apply(&PhaseEvent::Log {
+                phase: "os-prep",
+                line: format!("line {index}"),
+            });
+        }
+        assert!(state.log_follow);
+        state.scroll_logs(-1, 5);
+        assert!(!state.log_follow);
+        state.scroll_logs(100, 5);
+        assert!(state.log_follow);
     }
 
     #[test]

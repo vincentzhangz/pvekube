@@ -79,6 +79,46 @@ impl VmConfig {
     }
 }
 
+/// One storage visible on a node (`GET /nodes/{node}/storage`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NodeStorage {
+    pub storage: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub active: Option<u8>,
+    #[serde(default)]
+    pub enabled: Option<u8>,
+}
+
+impl NodeStorage {
+    pub fn is_enabled(&self) -> bool {
+        self.active.unwrap_or(1) != 0 && self.enabled.unwrap_or(1) != 0
+    }
+
+    /// Directory-like storages can hold an `import/` image. LVM, ZFS, and
+    /// RBD cannot; Proxmox rejects uploads to them.
+    pub fn is_file_based(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "dir" | "nfs" | "cifs" | "glusterfs" | "cephfs"
+        )
+    }
+
+    pub fn supports(&self, content: &str) -> bool {
+        self.content
+            .split(',')
+            .any(|item| item.trim() == content)
+    }
+
+    /// The storage can receive `download-url` / `upload` with `content=import`.
+    pub fn accepts_import(&self) -> bool {
+        self.is_enabled() && self.is_file_based() && self.supports("import")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StorageEntry {
     pub volid: String,
@@ -150,7 +190,9 @@ pub struct TicketResponse {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TaskStatus {
     pub status: String,
-    #[serde(default)]
+    /// Proxmox names this `exitstatus` (`OK` or the error text). `exitcode`
+    /// is accepted so fixtures written against the old name still parse.
+    #[serde(default, alias = "exitstatus")]
     pub exitcode: Option<String>,
     #[serde(default)]
     pub starttime: Option<u64>,
@@ -237,11 +279,32 @@ mod tests {
     }
 
     #[test]
+    fn task_status_reads_the_proxmox_exitstatus_field() {
+        let ok: TaskStatus = serde_json::from_value(serde_json::json!({
+            "status": "stopped",
+            "exitstatus": "OK"
+        }))
+        .expect("status");
+        assert!(ok.is_ok());
+        assert_eq!(ok.failure(), None);
+
+        let failed: TaskStatus = serde_json::from_value(serde_json::json!({
+            "status": "stopped",
+            "exitstatus": "volume 'local:import/debian-12.qcow2' already exists"
+        }))
+        .expect("status");
+        assert_eq!(
+            failed.failure().as_deref(),
+            Some("volume 'local:import/debian-12.qcow2' already exists")
+        );
+    }
+
+    #[test]
     fn vm_config_tag_list_and_template() {
         let config: VmConfig = serde_json::from_value(serde_json::json!({
             "name": "k3s-server-1",
             "template": 1,
-            "tags": "pvekube, role=template ,os=debian-12",
+            "tags": "pvekube, role-template ,os-debian-12",
             "digest": "abc",
             "something-else": 42
         }))
@@ -249,7 +312,7 @@ mod tests {
         assert!(config.is_template());
         assert_eq!(
             config.tag_list(),
-            vec!["pvekube", "role=template", "os=debian-12"]
+            vec!["pvekube", "role-template", "os-debian-12"]
         );
         // Named fields are captured by their struct fields; flatten keeps
         // everything else for the raw escape hatch.
@@ -268,7 +331,7 @@ mod tests {
                 "name": "k3s-template",
                 "node": "pve1",
                 "template": 1,
-                "tags": "pvekube; role=template;;cluster=lab "
+                "tags": "pvekube; role-template;;cluster-lab "
             },
             {"vmid": 101, "name": "k3s-server-1", "node": "pve2"}
         ]))
@@ -276,7 +339,7 @@ mod tests {
         assert!(listed[0].template);
         assert_eq!(
             listed[0].tags,
-            vec!["pvekube", "role=template", "cluster=lab"]
+            vec!["pvekube", "role-template", "cluster-lab"]
         );
         assert_eq!(listed[0].node, "pve1");
         assert!(!listed[1].template);

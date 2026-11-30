@@ -191,6 +191,10 @@ pub struct WizardState {
     /// Lines replacing the step body (TOFU screen / TOTP prompt).
     pub prompt: Option<String>,
     pub cancelled: bool,
+    /// Last auto-filled server and agent addresses. Editing either field
+    /// stops the wizard from replacing it when the CIDR or counts change.
+    suggested_server_ips: String,
+    suggested_agent_ips: String,
 }
 
 impl Default for WizardState {
@@ -216,6 +220,8 @@ impl WizardState {
             display: "Generate a new dedicated ed25519 cluster key".to_owned(),
             blocked: false,
         });
+        let (server_ips, agent_ips) =
+            suggest_node_addresses("192.168.10.0/24", 1, 2).unwrap_or_default();
         Self {
             step: Step::Cluster,
             step_index: 0,
@@ -265,6 +271,16 @@ impl WizardState {
                             value: String::new(),
                             optional: true,
                         },
+                        Field::Text {
+                            label: "server ips".to_owned(),
+                            value: server_ips.clone(),
+                            optional: false,
+                        },
+                        Field::Text {
+                            label: "agent ips".to_owned(),
+                            value: agent_ips.clone(),
+                            optional: false,
+                        },
                     ],
                 ),
                 ("guest OS", catalog_fields()),
@@ -276,6 +292,8 @@ impl WizardState {
             error: None,
             prompt: None,
             cancelled: false,
+            suggested_server_ips: server_ips,
+            suggested_agent_ips: agent_ips,
         }
     }
 
@@ -294,6 +312,115 @@ impl WizardState {
         self.step_index = step.index();
         self.field_index = 0;
         self.cancelled = false;
+    }
+
+    /// Fill fields from CLI flags. Explicit server and agent addresses stay
+    /// put when the CIDR or counts later change; omitted addresses follow the suggestion.
+    pub fn apply_defaults(&mut self, defaults: &WizardDefaults) {
+        self.set_text(0, "cluster name", defaults.cluster_name.as_deref());
+        if let Some(servers) = defaults.servers {
+            self.set_select(0, "k3s servers", &servers.to_string());
+        }
+        if let Some(agents) = defaults.agents {
+            self.set_text(0, "k3s agents", Some(&agents.to_string()));
+        }
+        if defaults.password_auth {
+            self.set_select(1, "auth mode", "password");
+        }
+        self.set_text(1, "endpoint", defaults.endpoint.as_deref());
+        self.set_text(1, "username", defaults.username.as_deref());
+        self.set_text(1, "token id", defaults.token_id.as_deref());
+        self.set_text(1, "token secret env", defaults.token_secret_env.as_deref());
+        self.set_text(
+            1,
+            "tls fingerprint (optional)",
+            defaults.tls_fingerprint.as_deref(),
+        );
+        self.set_text(1, "storage", defaults.storage.as_deref());
+        self.set_text(1, "bridge", defaults.bridge.as_deref());
+        self.set_text(1, "pve nodes", defaults.pve_nodes.as_deref());
+        self.set_text(2, "cidr", defaults.cidr.as_deref());
+        self.set_text(2, "gateway", defaults.gateway.as_deref());
+        self.set_text(2, "dns (comma-sep)", defaults.dns.as_deref());
+        self.set_text(2, "api vip (optional)", defaults.api_vip.as_deref());
+        self.refresh_node_addresses();
+        if defaults.server_ips.is_some() {
+            self.set_text(2, "server ips", defaults.server_ips.as_deref());
+        }
+        if defaults.agent_ips.is_some() {
+            self.set_text(2, "agent ips", defaults.agent_ips.as_deref());
+        }
+        if let Some(prefix) = &defaults.guest_image_prefix {
+            self.set_select_prefix(3, "guest image", prefix);
+        }
+        if let Some(path) = &defaults.ssh_key {
+            self.select_ssh_key(path);
+        }
+    }
+
+    fn set_text(&mut self, step: usize, label: &str, value: Option<&str>) {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return;
+        };
+        let Some(fields) = self.fields.get_mut(step) else {
+            return;
+        };
+        for field in &mut fields.1 {
+            if field.label() != label {
+                continue;
+            }
+            if let Field::Text { value: current, .. } = field {
+                *current = value.to_owned();
+            }
+            return;
+        }
+    }
+
+    fn set_select(&mut self, step: usize, label: &str, value: &str) {
+        self.set_select_prefix(step, label, value);
+    }
+
+    fn set_select_prefix(&mut self, step: usize, label: &str, prefix: &str) {
+        let Some(fields) = self.fields.get_mut(step) else {
+            return;
+        };
+        for field in &mut fields.1 {
+            if field.label() != label {
+                continue;
+            }
+            if let Field::Select {
+                options, selected, ..
+            } = field
+                && let Some(index) = options.iter().position(|option| option.starts_with(prefix))
+            {
+                *selected = index;
+            }
+            return;
+        }
+    }
+
+    fn select_ssh_key(&mut self, path: &str) {
+        if let Some(index) = self
+            .key_choices
+            .iter()
+            .position(|choice| choice.path == path)
+        {
+            self.selected_key = index;
+            return;
+        }
+        if path == "~/.ssh/id_ed25519" {
+            return;
+        }
+        let insert_at = self.key_choices.len().saturating_sub(1);
+        self.key_choices.insert(
+            insert_at,
+            KeyChoice {
+                path: path.to_owned(),
+                display: path.to_owned(),
+                blocked: false,
+            },
+        );
+        self.selected_key = insert_at;
     }
 
     /// Write the TOFU-confirmed fingerprint into the `tls fingerprint`
@@ -478,6 +605,9 @@ impl WizardState {
 
     /// Advance to the next step, checking required fields first.
     fn advance(&mut self) {
+        if self.step == Step::Network {
+            self.refresh_node_addresses();
+        }
         let mode = self.proxmox_auth_mode();
         let mut missing: Option<String> = None;
         for (index, field) in self.fields().iter().enumerate() {
@@ -512,6 +642,51 @@ impl WizardState {
             self.step_index += 1;
             self.field_index = 0;
             self.step = Step::from_index(self.step_index);
+        }
+    }
+
+    /// Replace untouched address fields from the current CIDR and node counts.
+    fn refresh_node_addresses(&mut self) {
+        let cidr = self.field_value(Step::Network.index(), "cidr");
+        let servers = self
+            .field_value(Step::Cluster.index(), "k3s servers")
+            .parse()
+            .unwrap_or(1);
+        let agents = self
+            .field_value(Step::Cluster.index(), "k3s agents")
+            .parse()
+            .unwrap_or(2);
+        let Some((server_ips, agent_ips)) = suggest_node_addresses(&cidr, servers, agents) else {
+            return;
+        };
+        let previous_servers = self.suggested_server_ips.clone();
+        let previous_agents = self.suggested_agent_ips.clone();
+        self.replace_suggested_text(
+            Step::Network.index(),
+            "server ips",
+            &previous_servers,
+            &server_ips,
+        );
+        self.replace_suggested_text(
+            Step::Network.index(),
+            "agent ips",
+            &previous_agents,
+            &agent_ips,
+        );
+        self.suggested_server_ips = server_ips;
+        self.suggested_agent_ips = agent_ips;
+    }
+
+    fn replace_suggested_text(&mut self, step: usize, label: &str, previous: &str, next: &str) {
+        let Some(Field::Text { value, .. }) = self.fields[step]
+            .1
+            .iter_mut()
+            .find(|field| field.label() == label)
+        else {
+            return;
+        };
+        if value.trim().is_empty() || value.trim() == previous.trim() {
+            *value = next.to_owned();
         }
     }
 
@@ -563,6 +738,8 @@ impl WizardState {
             gateway: get(2, "gateway"),
             dns: get(2, "dns (comma-sep)"),
             api_vip: non_empty(get(2, "api vip (optional)")),
+            server_ips: get(2, "server ips"),
+            agent_ips: get(2, "agent ips"),
             os_selection: get(3, "guest image"),
             ssh_key_path: key.path.clone(),
             generate_key: key.path == "<generate>",
@@ -626,12 +803,58 @@ fn proxmox_fields() -> Vec<Field> {
     ]
 }
 
+/// Default server addresses start at `.10`; agent addresses start at `.21`.
+fn suggest_node_addresses(cidr: &str, servers: u32, agents: u32) -> Option<(String, String)> {
+    let address = cidr.split('/').next()?.trim();
+    let mut octets = address.split('.');
+    let first = octets.next()?;
+    let second = octets.next()?;
+    let third = octets.next()?;
+    if octets.next().is_none() {
+        return None;
+    }
+    let base = format!("{first}.{second}.{third}");
+    let server_ips = (0..servers.max(1))
+        .map(|index| format!("{base}.{}", 10 + index))
+        .collect::<Vec<_>>()
+        .join(",");
+    let agents = agents.max(1);
+    let agent_ips = format!("{base}.21-{base}.{}", 20 + agents);
+    Some((server_ips, agent_ips))
+}
+
 fn non_empty(value: String) -> Option<String> {
     if value.trim().is_empty() {
         None
     } else {
         Some(value.trim().to_owned())
     }
+}
+
+/// Flag values that prefill the wizard. Empty options leave the built-in default.
+#[derive(Debug, Default, Clone)]
+pub struct WizardDefaults {
+    pub cluster_name: Option<String>,
+    pub servers: Option<u32>,
+    pub agents: Option<u32>,
+    pub password_auth: bool,
+    pub endpoint: Option<String>,
+    pub username: Option<String>,
+    pub token_id: Option<String>,
+    pub token_secret_env: Option<String>,
+    pub tls_fingerprint: Option<String>,
+    pub storage: Option<String>,
+    pub bridge: Option<String>,
+    pub pve_nodes: Option<String>,
+    pub cidr: Option<String>,
+    pub gateway: Option<String>,
+    pub dns: Option<String>,
+    pub api_vip: Option<String>,
+    pub server_ips: Option<String>,
+    pub agent_ips: Option<String>,
+    /// Catalog label prefix, e.g. `debian 12`.
+    pub guest_image_prefix: Option<String>,
+    pub ssh_key: Option<String>,
 }
 
 /// What the wizard collected; the CLI turns this into [`pvekube_core::ClusterConfig`].
@@ -655,6 +878,8 @@ pub struct InitSelection {
     pub gateway: String,
     pub dns: String,
     pub api_vip: Option<String>,
+    pub server_ips: String,
+    pub agent_ips: String,
     pub os_selection: String,
     pub ssh_key_path: String,
     pub generate_key: bool,
@@ -780,6 +1005,8 @@ fn step_lines(state: &WizardState, inner_width: usize) -> Vec<Line<'static>> {
             format!("endpoint:     {}", summary.endpoint),
             format!("pve nodes:    {}", summary.pve_nodes.join(",")),
             format!("network:      {} gw {}", summary.cidr, summary.gateway),
+            format!("servers:      {}", summary.server_ips),
+            format!("agents:       {}", summary.agent_ips),
             format!("guest image:  {}", summary.os_selection),
             format!("ssh key:      {}", summary.ssh_key_path),
         ] {
@@ -1087,6 +1314,8 @@ fn cancelled_selection() -> InitSelection {
         gateway: String::new(),
         dns: String::new(),
         api_vip: None,
+        server_ips: String::new(),
+        agent_ips: String::new(),
         os_selection: String::new(),
         ssh_key_path: String::new(),
         generate_key: false,
@@ -1225,6 +1454,8 @@ mod tests {
         assert_eq!(options.endpoint, "https://https://pve.example.lan:8006");
         assert_eq!(options.proxmox_user, "root@pam");
         assert_eq!(options.pve_nodes, vec!["pve1", "pve2", "pve3"]);
+        assert_eq!(options.server_ips, "192.168.10.10");
+        assert_eq!(options.agent_ips, "192.168.10.21-192.168.10.22");
         assert!(
             options.password.is_none(),
             "token mode collects no password"
@@ -1383,6 +1614,32 @@ mod tests {
         let mut state = state();
         assert!(state.handle_key(key(KeyCode::Esc)));
         assert!(state.cancelled);
+    }
+
+    #[test]
+    fn flags_prefill_the_wizard_and_explicit_addresses_stick() {
+        let mut state = WizardState::new(&[]);
+        state.apply_defaults(&WizardDefaults {
+            cluster_name: Some("laeb".to_owned()),
+            endpoint: Some("https://10.0.0.10:8006".to_owned()),
+            pve_nodes: Some("node01,node02".to_owned()),
+            cidr: Some("10.0.0.0/24".to_owned()),
+            gateway: Some("10.0.0.1".to_owned()),
+            server_ips: Some("10.0.0.11".to_owned()),
+            agent_ips: Some("10.0.0.21-10.0.0.22".to_owned()),
+            ssh_key: Some("~/.ssh/personal".to_owned()),
+            ..WizardDefaults::default()
+        });
+        for _ in 0..5 {
+            assert!(!state.handle_key(key(KeyCode::Enter)));
+        }
+        let options = state.to_init_options();
+        assert_eq!(state.step, Step::Confirm);
+        assert_eq!(options.cluster_name, "laeb");
+        assert_eq!(options.endpoint, "https://10.0.0.10:8006");
+        assert_eq!(options.server_ips, "10.0.0.11");
+        assert_eq!(options.agent_ips, "10.0.0.21-10.0.0.22");
+        assert_eq!(options.ssh_key_path, "~/.ssh/personal");
     }
 
     #[test]

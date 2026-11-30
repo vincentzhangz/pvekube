@@ -169,8 +169,106 @@ fn file_source(config: &ClusterConfig, path: &Path) -> Result<ImageSource, Phase
     })
 }
 
+/// Download a catalog image on this machine and check it against the pinned
+/// digest. Used when the Proxmox node cannot fetch the URL itself.
+///
+/// curl's own meter writes to the terminal and paints over the progress
+/// view, so the process is silenced and size updates go to the phase log.
+async fn fetch_verified_image(
+    events: &EventBus,
+    phase: &'static str,
+    url: &str,
+    source: &ImageSource,
+) -> Result<PathBuf, PhaseError> {
+    let path = std::env::temp_dir().join(format!("pvekube-{}", source.filename()));
+    if let Ok(hashed) = hash_file(&path, source.algorithm())
+        && hashed == source.checksum()
+    {
+        events.log(
+            phase,
+            format!("reusing verified image at {}", path.display()),
+        );
+        return Ok(path);
+    }
+    let _ = std::fs::remove_file(&path);
+    events.log(phase, format!("downloading {url} on this machine"));
+    let progress_path = path.clone();
+    let progress_bus = events.clone();
+    let progress = tokio::spawn(async move {
+        let mut reported = 0u64;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let bytes = std::fs::metadata(&progress_path)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let mebibytes = bytes / (1024 * 1024);
+            if mebibytes > reported {
+                reported = mebibytes;
+                progress_bus.log(phase, format!("downloaded {mebibytes} MiB"));
+            }
+        }
+    });
+    let download_url = url.to_owned();
+    let target = path.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("curl")
+            .args([
+                "-fL",
+                "-sS",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "-A",
+                concat!("pvekube/", env!("CARGO_PKG_VERSION")),
+                "-o",
+            ])
+            .arg(&target)
+            .arg(&download_url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+    })
+    .await;
+    progress.abort();
+    let output = joined
+        .map_err(|error| PhaseError::Retryable(format!("download task failed: {error}")))?
+        .map_err(|error| {
+            PhaseError::Retryable(format!("curl is required to download the image: {error}"))
+        })?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&path);
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        return Err(PhaseError::Retryable(format!(
+            "curl exited with {} downloading {url}{suffix}",
+            output.status
+        )));
+    }
+    let expected = source.checksum().to_owned();
+    let algorithm = source.algorithm();
+    let hashed = hash_file(&path, algorithm)?;
+    if hashed != expected {
+        let _ = std::fs::remove_file(&path);
+        return Err(PhaseError::Fatal(format!(
+            "checksum mismatch for {url}: got {hashed}, catalog has {expected}"
+        )));
+    }
+    Ok(path)
+}
+
 fn sha256_file(path: &Path) -> Result<String, PhaseError> {
-    use sha2::{Digest as _, Sha256};
+    hash_file(path, ChecksumAlgorithm::Sha256)
+}
+
+fn hash_file(path: &Path, algorithm: ChecksumAlgorithm) -> Result<String, PhaseError> {
+    use sha2::{Digest as _, Sha256, Sha512};
     use std::io::Read as _;
 
     let mut file = std::fs::File::open(path).map_err(|error| {
@@ -179,24 +277,45 @@ fn sha256_file(path: &Path) -> Result<String, PhaseError> {
             path.display()
         ))
     })?;
-    let mut hasher = Sha256::new();
     let mut buffer = [0u8; 1024 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| {
-            PhaseError::Fatal(format!(
-                "cannot read image file {}: {error}",
-                path.display()
-            ))
-        })?;
-        if read == 0 {
-            break;
+    let mut hex = String::new();
+    match algorithm {
+        ChecksumAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            loop {
+                let read = file.read(&mut buffer).map_err(|error| {
+                    PhaseError::Fatal(format!(
+                        "cannot read image file {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            for byte in hasher.finalize() {
+                hex.push_str(&format!("{byte:02x}"));
+            }
         }
-        hasher.update(&buffer[..read]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest.iter() {
-        hex.push_str(&format!("{byte:02x}"));
+        ChecksumAlgorithm::Sha512 => {
+            let mut hasher = Sha512::new();
+            loop {
+                let read = file.read(&mut buffer).map_err(|error| {
+                    PhaseError::Fatal(format!(
+                        "cannot read image file {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+            }
+            for byte in hasher.finalize() {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+        }
     }
     Ok(hex)
 }
@@ -366,42 +485,114 @@ impl EnsureTemplatePhase {
         source: &ImageSource,
     ) -> Result<(), PhaseError> {
         let storage = &self.ctx.config.proxmox.storage;
+        let storages = self.ctx.proxmox.node_storages(node).await.map_err(fatal)?;
+        let image_storage = match params::image_placement(storage, &storages) {
+            params::ImagePlacement::Qm => {
+                events.log(
+                    self.id(),
+                    format!(
+                        "{storage} cannot store an image file, and no directory storage has import content; importing over SSH"
+                    ),
+                );
+                return self.build_via_qm(events, node, vmid, source).await;
+            }
+            params::ImagePlacement::Download(image) => image,
+        };
+        if image_storage != *storage {
+            events.log(
+                self.id(),
+                format!(
+                    "{storage} is not file storage; the image goes on {image_storage} and the VM disk stays on {storage}"
+                ),
+            );
+        }
         let filename = source.filename();
         if let Some(url) = source.url() {
             events.log(
                 self.id(),
-                format!("downloading {url} onto {storage} on {node}"),
+                format!("downloading {url} onto {image_storage} on {node}"),
             );
-            let upid = self
-                .ctx
-                .proxmox
-                .download_url(&DownloadUrlRequest {
-                    node,
-                    storage,
-                    filename: &filename,
-                    url,
-                    content: pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
-                    checksum: source.checksum(),
-                    checksum_algorithm: source.algorithm().as_str(),
-                })
-                .await
-                .map_err(fatal)?;
-            self.ctx
-                .proxmox
-                .wait_task(&upid, self.ctx.node_timeout)
-                .await
-                .map_err(fatal)?;
+            let remote = async {
+                let upid = self
+                    .ctx
+                    .proxmox
+                    .download_url(&DownloadUrlRequest {
+                        node,
+                        storage: &image_storage,
+                        filename: &filename,
+                        url,
+                        content: pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
+                        checksum: source.checksum(),
+                        checksum_algorithm: source.algorithm().as_str(),
+                    })
+                    .await
+                    .map_err(fatal)?;
+                self.ctx
+                    .proxmox
+                    .wait_task(&upid, self.ctx.node_timeout)
+                    .await
+                    .map_err(fatal)?;
+                Ok::<(), PhaseError>(())
+            }
+            .await;
+            if let Err(error) = remote {
+                if image_already_present(&error) {
+                    events.log(
+                        self.id(),
+                        format!("image {filename} is already on {image_storage}"),
+                    );
+                } else {
+                    events.log(
+                        self.id(),
+                        format!(
+                            "{node} could not download the image ({error}); downloading it on this machine and uploading"
+                        ),
+                    );
+                    let path = fetch_verified_image(events, self.id(), url, source).await?;
+                    let upid = self
+                        .ctx
+                        .proxmox
+                        .upload_image(
+                            node,
+                            &image_storage,
+                            &filename,
+                            &path,
+                            pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
+                        )
+                        .await
+                        .map_err(fatal)?;
+                    let imported = self
+                        .ctx
+                        .proxmox
+                        .wait_task(&upid, self.ctx.node_timeout)
+                        .await
+                        .map_err(fatal);
+                    match imported {
+                        Ok(_) => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Err(error) if image_already_present(&error) => {
+                            events.log(
+                                self.id(),
+                                format!("image {filename} is already on {image_storage}"),
+                            );
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         } else if let Some(path) = source.local_path() {
             events.log(
                 self.id(),
-                format!("uploading {} onto {storage} on {node}", path.display()),
+                format!("uploading {} onto {image_storage} on {node}", path.display()),
             );
             let upid = self
                 .ctx
                 .proxmox
                 .upload_image(
                     node,
-                    storage,
+                    &image_storage,
                     &filename,
                     path,
                     pvekube_proxmox::DOWNLOAD_CONTENT_IMPORT,
@@ -426,7 +617,12 @@ impl EnsureTemplatePhase {
             .create_qemu(
                 node,
                 vmid,
-                &params::template_create_params(&self.ctx.config, &filename, source.checksum()),
+                &params::template_create_params(
+                    &self.ctx.config,
+                    &filename,
+                    source.checksum(),
+                    &image_storage,
+                ),
             )
             .await
             .map_err(fatal)?;
@@ -436,18 +632,39 @@ impl EnsureTemplatePhase {
             .await
             .map_err(fatal)?;
 
-        events.log(self.id(), format!("converting VM {vmid} into a template"));
-        let upid = self
+        // Creating with `template=1` already marks the VM. A second
+        // conversion returns HTTP 500: "you can't convert a template to a
+        // template".
+        let created = self
             .ctx
             .proxmox
-            .create_template(node, vmid)
+            .qemu_config(node, vmid)
             .await
             .map_err(fatal)?;
-        self.ctx
-            .proxmox
-            .wait_task(&upid, self.ctx.node_timeout)
-            .await
-            .map_err(fatal)?;
+        if created.is_template() {
+            events.log(
+                self.id(),
+                format!("VM {vmid} on {node} is already a template"),
+            );
+            return Ok(());
+        }
+        events.log(self.id(), format!("converting VM {vmid} into a template"));
+        match self.ctx.proxmox.create_template(node, vmid).await {
+            Ok(upid) => {
+                self.ctx
+                    .proxmox
+                    .wait_task(&upid, self.ctx.node_timeout)
+                    .await
+                    .map_err(fatal)?;
+            }
+            Err(error) if already_a_template(&error) => {
+                events.log(
+                    self.id(),
+                    format!("VM {vmid} on {node} is already a template"),
+                );
+            }
+            Err(error) => return Err(fatal(error)),
+        }
         Ok(())
     }
 
@@ -789,6 +1006,19 @@ impl CreateVmsPhase {
             .cloned()
             .unwrap_or_else(|| (target.to_owned(), self.ctx.config.template.vmid))
     }
+}
+
+fn already_a_template(error: &pvekube_proxmox::ProxmoxError) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("convert a template to a template")
+}
+
+/// A download or upload that found the file already on storage is done.
+fn image_already_present(error: &PhaseError) -> bool {
+    let text = error.to_string().to_ascii_lowercase();
+    text.contains("already exists") || text.contains("file exists")
 }
 
 fn fatal(error: pvekube_proxmox::ProxmoxError) -> PhaseError {
@@ -2008,7 +2238,7 @@ mod ssh_phase_tests {
                 VmConfig {
                     name: Some(format!("template-{vmid}")),
                     template: Some(1),
-                    tags: Some("pvekube,role=template".to_owned()),
+                    tags: Some("pvekube,role-template".to_owned()),
                     digest: None,
                     raw: serde_json::Value::Null,
                 },
@@ -3152,7 +3382,7 @@ mod ssh_phase_tests {
             "{create}"
         );
         // The digest tag is what `images list` marks as stale later.
-        assert!(create.contains("image="), "{create}");
+        assert!(create.contains("image-"), "{create}");
         assert!(
             calls
                 .iter()

@@ -88,7 +88,7 @@ fn build_http(fingerprint: Option<&str>) -> Result<reqwest::Client, ProxmoxError
         .https_only(true);
     if let Some(fingerprint) = fingerprint {
         let config = tls::pinned_client_config(fingerprint)?;
-        builder = builder.use_preconfigured_tls(Some(config));
+        builder = builder.use_preconfigured_tls(config);
     }
     Ok(builder.build()?)
 }
@@ -333,8 +333,9 @@ impl ProxmoxClient {
         Ok(envelope.data)
     }
 
-    /// Multipart form POST for storage uploads: the file part is streamed
-    /// from disk, never buffered.
+    /// Multipart form POST for storage uploads. The file part is streamed
+    /// from disk. Callers must give that part a known length so the request
+    /// carries `Content-Length`; pveproxy rejects chunked bodies.
     pub(crate) async fn post_multipart<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -372,10 +373,35 @@ impl ProxmoxClient {
         let path = format!("/nodes/{node}/tasks/{encoded}/status");
         let deadline = Instant::now() + timeout;
         let mut interval = Duration::from_millis(250);
+        let mut missing_exit = 0u8;
         loop {
             let status: TaskStatus = self.get(&path).await?;
             if !status.is_running() {
+                // The status flips to stopped a moment before `exitstatus`
+                // is written. Reading it too early looks like "unknown".
+                if status.exitcode.is_none() && missing_exit < 5 {
+                    missing_exit += 1;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
                 if let Some(exitcode) = status.failure() {
+                    let log = self
+                        .task_log(upid, 200)
+                        .await
+                        .ok()
+                        .map(|lines| {
+                            lines
+                                .into_iter()
+                                .map(|line| line.t)
+                                .filter(|line| !line.trim().is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|text| !text.is_empty());
+                    let exitcode = match log {
+                        Some(log) => format!("{exitcode}\n{log}"),
+                        None => exitcode,
+                    };
                     return Err(ProxmoxError::TaskFailed {
                         upid: upid.to_owned(),
                         exitcode,
@@ -469,6 +495,19 @@ impl ProxmoxClient {
             .expect("test http client");
         let endpoint = url::Url::parse(endpoint).expect("test endpoint");
         Self::bootstrap_ticket_with(http, endpoint, username, password.into(), totp).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preconfigured_rustls_config_is_accepted_by_reqwest() {
+        crate::ensure_crypto_provider();
+        let (config, _) = crate::tls::capture_client_config();
+        reqwest::Client::builder()
+            .use_preconfigured_tls(config)
+            .build()
+            .expect("reqwest recognizes the capture ClientConfig");
     }
 }
 

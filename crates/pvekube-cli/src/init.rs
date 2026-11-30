@@ -49,8 +49,62 @@ pub struct InitOptions {
     pub api_vip: Option<Ipv4Addr>,
     pub server_count: u32,
     pub agent_count: u32,
+    /// Comma-separated server addresses. Empty uses `.10` upward inside the CIDR.
+    pub server_ips: Option<String>,
+    /// Agent addresses as `START-END` or a comma-separated list. Empty uses `.21` upward.
+    pub agent_ips: Option<String>,
     pub ssh_private_key: PathBuf,
     pub output: Option<PathBuf>,
+}
+
+/// Reach the Proxmox endpoint and pin the certificate it presents.
+///
+/// On a terminal this is the connection check for a flag-based `init`: one
+/// confirmation of the TLS fingerprint, then the config is written. Pass
+/// `--tls-fingerprint` to accept a known certificate without that prompt.
+/// Without a terminal the fingerprint flag is required.
+pub fn confirm_endpoint(options: &mut InitOptions) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new().context("tokio runtime")?;
+    let probed = runtime
+        .block_on(crate::bootstrap::probe_tls(&options.endpoint))
+        .map_err(|error| anyhow::anyhow!("could not reach {}: {error:#}", options.endpoint))?;
+    if let Some(expected) = options.tls_fingerprint.clone() {
+        if !fingerprints_agree(&expected, &probed)? {
+            bail!(
+                "TLS fingerprint mismatch for {}: endpoint presented {probed}, --tls-fingerprint is {expected}",
+                options.endpoint
+            );
+        }
+        options.tls_fingerprint = Some(probed);
+        println!("reached {} (certificate matches --tls-fingerprint)", options.endpoint);
+        return Ok(());
+    }
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if !tty {
+        bail!(
+            "reached {endpoint} and it presented {probed}. Pass --tls-fingerprint with that value to write the config without a prompt",
+            endpoint = options.endpoint,
+            probed = probed,
+        );
+    }
+    let mut terminal = ratatui::init();
+    let accepted =
+        pvekube_tui::wizard::confirm_fingerprint(&mut terminal, &options.endpoint, &probed);
+    ratatui::restore();
+    if !accepted {
+        bail!("fingerprint not confirmed");
+    }
+    options.tls_fingerprint = Some(probed);
+    Ok(())
+}
+
+fn fingerprints_agree(expected: &str, probed: &str) -> Result<bool> {
+    let expected = pvekube_proxmox::normalize_fingerprint(expected)
+        .map_err(|error| anyhow::anyhow!("invalid --tls-fingerprint: {error}"))?;
+    let probed = pvekube_proxmox::normalize_fingerprint(probed)
+        .map_err(|error| anyhow::anyhow!("endpoint presented an invalid fingerprint: {error}"))?;
+    Ok(expected == probed)
 }
 
 /// Build the cluster config from init options, validate it, and write it
@@ -87,14 +141,74 @@ pub fn run_init(options: &InitOptions, state_dir: Option<&Path>) -> Result<PathB
     let report =
         pvekube_core::write_cluster_config(&target, &paths.history_dir, &mut config, &identity)?;
 
-    println!("wrote {}", target.display());
-    println!("content hash: {}", report.content_hash);
     println!(
-        "next: `pvekube validate -c {}` then `pvekube plan -c {}`",
-        target.display(),
-        target.display()
+        "{}",
+        success_message(&target, &report.content_hash, &config)
     );
     Ok(target)
+}
+
+/// What `init` prints after a successful write. The file is already valid;
+/// the useful next step is to review the defaults, then preview and provision.
+fn success_message(target: &Path, content_hash: &str, config: &ClusterConfig) -> String {
+    let servers = config.servers.nodes.len();
+    let agents = config
+        .agents
+        .count
+        .map(usize::from)
+        .unwrap_or(config.agents.nodes.len());
+    let server_addrs = config
+        .servers
+        .nodes
+        .iter()
+        .map(|node| node.ip.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let agent_addrs = config
+        .agents
+        .ip_range
+        .clone()
+        .unwrap_or_else(|| "unset".to_owned());
+    format!(
+        "\
+wrote {path}
+content hash: {content_hash}
+
+Review the generated defaults in that file before provisioning:
+  network   {cidr} via {gateway}
+  proxmox   storage {storage}, bridge {bridge}
+  nodes     {servers} at {server_addrs}; {agents} at {agent_addrs}
+  token     {token}
+
+  pvekube plan -c {path}
+  pvekube up -c {path}",
+        path = target.display(),
+        cidr = config.network.cidr,
+        gateway = config.network.gateway,
+        storage = config.proxmox.storage,
+        bridge = config.proxmox.bridge,
+        servers = count_phrase(servers, "server", "servers"),
+        server_addrs = server_addrs,
+        agents = count_phrase(agents, "agent", "agents"),
+        agent_addrs = agent_addrs,
+        token = token_line(&config.proxmox.token_secret),
+    )
+}
+
+fn count_phrase(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{count} {plural}")
+    }
+}
+
+fn token_line(secret: &SecretRef) -> String {
+    match secret {
+        SecretRef::Env { env } => format!("environment variable {env}"),
+        SecretRef::File { file } => format!("file {}", file.display()),
+        SecretRef::Keyring { keyring } => format!("OS keyring ({keyring})"),
+    }
 }
 
 /// Which `tokenSecret` form the generated config uses.
@@ -193,7 +307,101 @@ fn bootstrap_token(options: &InitOptions) -> Result<()> {
     })
 }
 
+const DEFAULT_CIDR: &str = "192.168.10.0/24";
+
+/// When `--server-ips` / `--agent-ips` fall outside the built-in LAN, use the
+/// `/24` those addresses share and `.1` as the gateway. An explicit `--cidr`
+/// is left alone so a real mismatch still fails.
+fn align_default_network(options: &mut InitOptions) -> Result<()> {
+    let addresses = explicit_node_addresses(options)?;
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    let net: ipnet::IpNet = options.cidr.parse().context("--cidr")?;
+    if addresses
+        .iter()
+        .all(|ip| net.contains(&std::net::IpAddr::V4(*ip)))
+    {
+        return Ok(());
+    }
+    if options.cidr != DEFAULT_CIDR {
+        return Ok(());
+    }
+    let octets = addresses[0].octets();
+    if addresses.iter().any(|ip| ip.octets()[..3] != octets[..3]) {
+        bail!("node addresses span more than one /24; pass --cidr for the LAN they share");
+    }
+    let cidr = format!("{}.{}.{}.0/24", octets[0], octets[1], octets[2]);
+    let inferred: ipnet::IpNet = cidr.parse().context("inferred cidr")?;
+    let default_gateway = Ipv4Addr::new(192, 168, 10, 1);
+    if options.gateway != default_gateway
+        && !inferred.contains(&std::net::IpAddr::V4(options.gateway))
+    {
+        bail!(
+            "--gateway {} is outside {cidr}; pass a gateway on that network",
+            options.gateway
+        );
+    }
+    if let Some(vip) = options.api_vip
+        && !inferred.contains(&std::net::IpAddr::V4(vip))
+    {
+        bail!("--api-vip {vip} is outside {cidr}");
+    }
+    for dns in &options.dns {
+        if !inferred.contains(&std::net::IpAddr::V4(*dns)) {
+            bail!("--dns {dns} is outside {cidr}");
+        }
+    }
+    if options.gateway == default_gateway {
+        options.gateway = Ipv4Addr::new(octets[0], octets[1], octets[2], 1);
+    }
+    eprintln!(
+        "node addresses are outside {DEFAULT_CIDR}; using {cidr} via {}",
+        options.gateway
+    );
+    options.cidr = cidr;
+    Ok(())
+}
+
+fn explicit_node_addresses(options: &InitOptions) -> Result<Vec<Ipv4Addr>> {
+    let mut addresses = Vec::new();
+    if let Some(raw) = options
+        .server_ips
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        addresses.extend(parse_ipv4_list(raw)?);
+    }
+    if let Some(raw) = options
+        .agent_ips
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some((start, end)) = raw.split_once('-') {
+            addresses.push(
+                start
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("invalid agent range start in {raw}"))?,
+            );
+            addresses.push(
+                end.trim()
+                    .parse()
+                    .with_context(|| format!("invalid agent range end in {raw}"))?,
+            );
+        } else {
+            addresses.extend(parse_ipv4_list(raw)?);
+        }
+    }
+    Ok(addresses)
+}
+
 fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
+    let mut options = options.clone();
+    align_default_network(&mut options)?;
+    let options = &options;
     if options.cluster_name.is_empty() {
         bail!("--name is required");
     }
@@ -207,14 +415,44 @@ fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
         bail!("--servers must be 1 or 3 (odd count for etcd)");
     }
 
-    // Server IPs .11/.12/.13; agents come from .21-.40 by default.
+    // Default server addresses start at .10; agents start at .21.
+    let net: ipnet::IpNet = options.cidr.parse().context("--cidr")?;
+    let prefix = net.prefix_len();
     let base = cidr_base(&options.cidr)?;
+    let explicit_servers = match options
+        .server_ips
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => Some(parse_ipv4_list(raw)?),
+        None => None,
+    };
+    if let Some(ips) = &explicit_servers {
+        if ips.len() != options.server_count as usize {
+            bail!(
+                "expected {} server address(es), got {}",
+                options.server_count,
+                ips.len()
+            );
+        }
+        for ip in ips {
+            if !net.contains(&std::net::IpAddr::V4(*ip)) {
+                bail!("server address {ip} is outside {}", options.cidr);
+            }
+        }
+    }
     let mut servers = Vec::new();
     for index in 1..=options.server_count {
-        let octet = 10 + index - 1;
+        let ip = if let Some(ips) = &explicit_servers {
+            format!("{}/{}", ips[(index - 1) as usize], prefix)
+        } else {
+            let octet = 10 + index - 1;
+            format!("{base}.{octet}/{prefix}")
+        };
         servers.push(ServerNode {
             name: format!("k3s-server-{index}"),
-            ip: format!("{base}.{octet}/24").parse().context("server ip")?,
+            ip: ip.parse().context("server ip")?,
             dns: None,
             proxmox_node: options
                 .proxmox_nodes
@@ -226,9 +464,20 @@ fn generate_config(options: &InitOptions) -> Result<ClusterConfig> {
             vmid: None,
         });
     }
-    let agent_range_start = 21;
-    let agent_range_end = 20 + options.agent_count.max(1);
-    let agent_range = format!("{base}.{agent_range_start}-{base}.{agent_range_end}");
+    let agent_count = options.agent_count.max(1);
+    let agent_range = match options
+        .agent_ips
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(raw) => normalize_agent_range(raw, agent_count, net)?,
+        None => {
+            let start = 21;
+            let end = 20 + agent_count;
+            format!("{base}.{start}-{base}.{end}")
+        }
+    };
 
     let ssh = ssh_section(options)?;
     let dns = if options.dns.is_empty() {
@@ -348,6 +597,74 @@ fn ssh_section(options: &InitOptions) -> Result<SshSection> {
     })
 }
 
+fn parse_ipv4_list(raw: &str) -> Result<Vec<Ipv4Addr>> {
+    let mut addresses = Vec::new();
+    for part in raw.split(|character| character == ',' || character == ' ') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let ip = part.split('/').next().unwrap_or(part);
+        addresses.push(
+            ip.parse()
+                .with_context(|| format!("invalid address {part}"))?,
+        );
+    }
+    if addresses.is_empty() {
+        bail!("no addresses in {raw:?}");
+    }
+    Ok(addresses)
+}
+
+/// Accept `START-END` or a comma-separated list and store a contiguous range.
+fn normalize_agent_range(raw: &str, count: u32, net: ipnet::IpNet) -> Result<String> {
+    let raw = raw.trim();
+    if let Some((start, end)) = raw.split_once('-') {
+        let start: Ipv4Addr = start
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid agent range start in {raw}"))?;
+        let end: Ipv4Addr = end
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid agent range end in {raw}"))?;
+        ensure_in_cidr(net, start)?;
+        ensure_in_cidr(net, end)?;
+        let available = u32::from(end)
+            .saturating_sub(u32::from(start))
+            .saturating_add(1);
+        if available < count {
+            bail!("agent range {raw} has {available} address(es) for {count} agents");
+        }
+        return Ok(format!("{start}-{end}"));
+    }
+    let addresses = parse_ipv4_list(raw)?;
+    if addresses.len() != count as usize {
+        bail!(
+            "expected {count} agent address(es) or a START-END range, got {}",
+            addresses.len()
+        );
+    }
+    let mut sorted = addresses;
+    sorted.sort();
+    let start = u32::from(sorted[0]);
+    for (offset, ip) in sorted.iter().enumerate() {
+        ensure_in_cidr(net, *ip)?;
+        if u32::from(*ip) != start + offset as u32 {
+            bail!("agent addresses must be contiguous; {raw} has a gap");
+        }
+    }
+    Ok(format!("{}-{}", sorted[0], sorted[sorted.len() - 1]))
+}
+
+fn ensure_in_cidr(net: ipnet::IpNet, ip: Ipv4Addr) -> Result<()> {
+    if net.contains(&std::net::IpAddr::V4(ip)) {
+        Ok(())
+    } else {
+        bail!("address {ip} is outside {net}");
+    }
+}
+
 fn cidr_base(cidr: &str) -> Result<String> {
     let net: ipnet::IpNet = cidr.parse().context("--cidr")?;
     let std::net::IpAddr::V4(v4) = net.addr() else {
@@ -368,10 +685,14 @@ fn expand_home(path: &Path) -> Result<PathBuf> {
 /// Run the interactive wizard and, when the operator picked password auth,
 /// the TLS probe / login / bootstrap; writes the config and returns its path
 /// (`None` when cancelled).
-pub fn run_interactive(state_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+pub fn run_interactive(
+    state_dir: Option<&Path>,
+    defaults: &pvekube_tui::wizard::WizardDefaults,
+) -> Result<Option<PathBuf>> {
     let choices = pvekube_tui::wizard::discover_ssh_keys(default_ssh_dir());
     let mut terminal = ratatui::init();
     let mut state = pvekube_tui::wizard::WizardState::new(&choices);
+    state.apply_defaults(defaults);
     let mut fingerprint: Option<String> = None;
     let mut bootstrapped = false;
     let mut attempts = 0u32;
@@ -537,6 +858,8 @@ pub fn options_from_selection(selection: &pvekube_tui::wizard::InitSelection) ->
         api_vip: selection.api_vip.as_deref().and_then(|ip| ip.parse().ok()),
         server_count: selection.servers,
         agent_count: selection.agents,
+        server_ips: Some(selection.server_ips.clone()),
+        agent_ips: Some(selection.agent_ips.clone()),
         ssh_private_key,
         output: None,
     }
@@ -587,6 +910,15 @@ fn generate_cluster_key(cluster_name: &str) -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn fingerprints_match_with_or_without_colons() {
+        let probed = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:\
+aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+        let compact = "AABBCCDDEEFF00112233445566778899AABBCCDDEEFF00112233445566778899";
+        assert!(fingerprints_agree(compact, probed).expect("compare"));
+        assert!(!fingerprints_agree(&"ab".repeat(32), probed).expect("compare"));
+    }
+
     fn options() -> InitOptions {
         InitOptions {
             cluster_name: "lab".to_owned(),
@@ -613,6 +945,8 @@ mod tests {
             api_vip: Some(Ipv4Addr::new(192, 168, 10, 50)),
             server_count: 3,
             agent_count: 2,
+            server_ips: None,
+            agent_ips: None,
             ssh_private_key: PathBuf::from("unused-in-generated-tests"),
             output: None,
         }
@@ -646,6 +980,8 @@ mod tests {
 
         assert_eq!(config.servers.nodes.len(), 3);
         assert_eq!(config.agents.count, Some(2));
+        assert_eq!(config.servers.nodes[0].ip.to_string(), "192.168.10.10/24");
+        assert_eq!(config.servers.nodes[2].ip.to_string(), "192.168.10.12/24");
         assert_eq!(
             config.agents.ip_range.as_deref(),
             Some("192.168.10.21-192.168.10.22")
@@ -659,6 +995,78 @@ mod tests {
             config.servers.nodes[2].proxmox_node.as_deref(),
             Some("pve3")
         );
+    }
+
+    #[test]
+    fn explicit_server_and_agent_addresses_replace_the_defaults() {
+        let mut options = with_test_key(options());
+        options.server_count = 1;
+        options.agent_count = 2;
+        options.cidr = "10.0.0.0/24".to_owned();
+        options.gateway = Ipv4Addr::new(10, 0, 0, 1);
+        options.api_vip = None;
+        options.server_ips = Some("10.0.0.11".to_owned());
+        options.agent_ips = Some("10.0.0.21,10.0.0.22".to_owned());
+        let config = generate_config(&options).expect("generate");
+        assert_eq!(config.servers.nodes[0].ip.to_string(), "10.0.0.11/24");
+        assert_eq!(
+            config.agents.ip_range.as_deref(),
+            Some("10.0.0.21-10.0.0.22")
+        );
+    }
+
+    #[test]
+    fn addresses_outside_the_default_lan_select_their_slash24() {
+        let mut options = with_test_key(options());
+        options.server_count = 1;
+        options.agent_count = 2;
+        options.api_vip = None;
+        options.server_ips = Some("10.0.0.50".to_owned());
+        options.agent_ips = Some("10.0.0.51-10.0.0.52".to_owned());
+        let config = generate_config(&options).expect("generate");
+        assert_eq!(config.network.cidr.to_string(), "10.0.0.0/24");
+        assert_eq!(config.network.gateway, Ipv4Addr::new(10, 0, 0, 1));
+        assert_eq!(config.servers.nodes[0].ip.to_string(), "10.0.0.50/24");
+        assert_eq!(
+            config.agents.ip_range.as_deref(),
+            Some("10.0.0.51-10.0.0.52")
+        );
+        assert!(pvekube_core::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn success_message_names_the_defaults_and_the_next_commands() {
+        let config = generate_config(&with_test_key(options())).expect("generate");
+        let message = success_message(Path::new("/tmp/lab/cluster.yaml"), "sha256:abc", &config);
+        assert!(message.contains("wrote /tmp/lab/cluster.yaml"), "{message}");
+        assert!(message.contains("content hash: sha256:abc"), "{message}");
+        assert!(
+            message.contains("network   192.168.10.0/24 via 192.168.10.1"),
+            "{message}"
+        );
+        assert!(
+            message.contains("proxmox   storage local-lvm, bridge vmbr0"),
+            "{message}"
+        );
+        assert!(
+            message.contains(
+                "nodes     3 servers at 192.168.10.10/24, 192.168.10.11/24, 192.168.10.12/24; 2 agents at 192.168.10.21-192.168.10.22"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("token     environment variable PVE_TOKEN_SECRET"),
+            "{message}"
+        );
+        assert!(
+            message.contains("pvekube plan -c /tmp/lab/cluster.yaml"),
+            "{message}"
+        );
+        assert!(
+            message.contains("pvekube up -c /tmp/lab/cluster.yaml"),
+            "{message}"
+        );
+        assert!(!message.contains("pvekube validate"), "{message}");
     }
 
     #[test]
