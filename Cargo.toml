@@ -30,7 +30,7 @@ pvekube-addons = { path = "crates/pvekube-addons", version = "0.1.0" }
 
 anyhow = "1.0.105"
 flate2 = "1.1.11"
-minisign = "0.10.0"
+minisign = "0.11.0"
 minisign-verify = "0.3.0"
 self-replace = "1.5.1"
 tar = "0.4.46"
